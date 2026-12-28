@@ -149,8 +149,8 @@ call venv\Scripts\activate.bat
 
 REM Install dependencies
 echo  Installing dependencies...
-pip install -q --upgrade pip 2>nul
-pip install -r requirements.txt 2>nul
+python -m pip install -q --upgrade pip 2>nul
+python -m pip install -r requirements.txt 2>nul
 if errorlevel 1 (
     echo.
     echo  [ERROR] Failed to install dependencies.
