@@ -4025,6 +4025,7 @@ class PhotoScribe(QMainWindow):
         # Track which result is selected. The row moves as photos finish, so
         # the photo itself is kept too.
         self._current_result_index = -1
+        self._discard_results = False  # the running batch was cleared
         self._results_rows = []      # the photo on each row of the list
         self._results_photo = None   # the photo the user is looking at
         self._detail_metadata = None  # what the detail panel was filled from
@@ -4830,7 +4831,8 @@ class PhotoScribe(QMainWindow):
             if parent_folder:
                 self.folder_name_label.setText(f"\U0001f4c1 {parent_folder}")
 
-        self.status_label.setText("Ready")
+        self.status_label.setText(
+            self._DISCARD_STATUS if self._discard_results else "Ready")
 
         # Detect and apply folder context
         filepaths = [item.filepath for item in items]
@@ -4843,6 +4845,8 @@ class PhotoScribe(QMainWindow):
 
         self._file_loader = None
 
+    _DISCARD_STATUS = "Stopping the previous batch…"
+
     def _clear_all(self):
         # Delete this folder's resume file first — it's keyed off the first
         # photo's directory, so we have to do it before dropping the list.
@@ -4853,7 +4857,21 @@ class PhotoScribe(QMainWindow):
                 self.log("Cleared saved progress for this folder")
             except Exception:
                 pass
-        self.photos.clear()
+        # Results arrive by position in the list, so what the running batch
+        # still sends must not reach photos added after this. A new list, as
+        # the worker holds the old one.
+        self.photos = []
+        self._posts_photo = None
+        if self._posts_worker:
+            self._posts_worker.cancel()
+        self.write_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        if self.worker:
+            self._discard_results = True
+            self.worker.cancel()
+            self.stop_btn.setEnabled(False)
+            self.progress_bar.setVisible(False)
+            self.status_label.setText(self._DISCARD_STATUS)
         self.folder_name_label.setText("")
         # Drop anything we auto-detected for the folder just cleared, so the
         # next batch starts clean instead of inheriting the last one's context.
@@ -5530,7 +5548,7 @@ class PhotoScribe(QMainWindow):
         return f"{h}h {m:02d}m"
 
     def _on_progress(self, index, status):
-        if index < 0 or index >= len(self.photos):
+        if self._discard_results or index < 0 or index >= len(self.photos):
             return
         self.photos[index].status = status
         self._update_photo_row(index)
@@ -5542,7 +5560,7 @@ class PhotoScribe(QMainWindow):
         )
 
     def _on_result(self, index, result):
-        if index < 0 or index >= len(self.photos):
+        if self._discard_results or index < 0 or index >= len(self.photos):
             return
         if isinstance(result, PhotoMetadata):
             if self.dedup_keywords_check.isChecked():
@@ -5573,7 +5591,15 @@ class PhotoScribe(QMainWindow):
     def _on_finished(self):
         self.generate_btn.setVisible(True)
         self.stop_btn.setVisible(False)
+        self.stop_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+
+        if self._discard_results:
+            # Any photos listed now came later: nothing to report or auto-write
+            self._discard_results = False
+            self.worker = None
+            self.status_label.setText("Ready")
+            return
 
         done = sum(1 for p in self.photos if p.status == "done")
         errors = sum(1 for p in self.photos if p.status == "error")

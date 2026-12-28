@@ -9,6 +9,7 @@ All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD)
 
 ### Fixed
 - Results shows the new text after a photo is regenerated or a CSV is imported. It kept the old text on screen until another photo was selected.
+- **Clear All stops the running batch.** It kept going, and a late result could be attached to a photo added afterwards. Generate returns once the photo in progress is finished.
 
 ## [1.8.5.4] — 2026-12-28
 

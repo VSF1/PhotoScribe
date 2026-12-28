@@ -1,7 +1,9 @@
 """Photos show in Results as they finish, without disturbing the user."""
+import threading
+
 import pytest
 
-from photoscribe import PhotoItem, PhotoMetadata, PhotoScribe
+from photoscribe import OllamaWorker, PhotoItem, PhotoMetadata, PhotoScribe
 
 
 @pytest.fixture
@@ -98,3 +100,54 @@ def test_scroll_position_is_kept(window, qapp):
     assert before > 0
     finish(window, 79, "79")
     assert bar.value() == before
+
+
+def test_clear_all_drops_results_of_the_running_batch(window, qtbot, monkeypatch):
+    """A late result went to whichever photo then had the same position."""
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(self, img, prompt):
+        calls.append(1)
+        started.set()
+        release.wait(10)
+        return '{"title": "Old", "caption": "Old", "keywords": ["old"]}'
+    monkeypatch.setattr(OllamaWorker, "_call_ollama", slow)
+    monkeypatch.setattr(OllamaWorker, "_encode_image", lambda self, path: "x")
+    written = []
+    monkeypatch.setattr(window, "_write_metadata", lambda auto=False: written.append(1))
+    window._refresh_timer.stop()
+    window.backend_combo.setCurrentIndex(0)
+    window._refresh_timer.stop()
+    window.model_combo.addItem("m")
+    window.auto_write_check.setChecked(True)
+
+    window._start_processing()
+    assert started.wait(5)
+    window._clear_all()
+    new = PhotoItem("/y/new.jpg", "new.jpg", status="done",
+                    metadata=PhotoMetadata(title="New"))
+    window._on_file_load_finished([new, PhotoItem("/y/2.jpg", "2.jpg")])
+    assert "Stopping" in window.status_label.text()
+    assert window.generate_btn.isHidden()  # one batch at a time
+    release.set()
+    qtbot.waitUntil(lambda: window.worker is None, timeout=5000)
+
+    assert new.metadata.title == "New"
+    assert [p.status for p in window.photos] == ["done", "pending"]
+    assert len(calls) == 1 and not written
+    assert not window.generate_btn.isHidden() and window.stop_btn.isEnabled()
+
+    # and the next batch works as usual
+    window._start_processing()
+    qtbot.waitUntil(lambda: window.worker is None, timeout=5000)
+    assert window.photos[1].metadata.title == "Old"
+    assert written
+
+
+def test_clear_all_drops_posts_being_written(window):
+    finish(window, 0, "A")
+    window._posts_photo = window.photos[0]
+    window._clear_all()
+    window._on_posts_result(0, PhotoMetadata(posts={"instagram": "x"}))
+    assert window.photos == [] and window.results_table.rowCount() == 0
