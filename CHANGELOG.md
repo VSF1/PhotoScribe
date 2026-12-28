@@ -10,6 +10,7 @@ All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD)
 - Status dots and the connection badge show their colours again, in both themes.
 - Write Metadata and Stop look disabled when they are.
 - **Changing the backend or pressing Refresh no longer freezes the window.** Looking for models could lock it for up to 18 seconds if a server did not answer. It now runs in the background, and the badge shows that it is looking.
+- **The backend menu changes to match the server found.** If the chosen server did not answer, the app could connect to the other local one without changing the menu, and generating then failed.
 
 ## [1.8.5.3] — 2026-12-28
 

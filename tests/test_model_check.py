@@ -80,3 +80,31 @@ def test_falls_back_to_a_local_server(monkeypatch):
     assert photoscribe.find_models("http://far:1") == (
         ["gemma-4-12b"], "LM Studio", "http://localhost:1234")
     assert asked[0] == "http://far:1/api/tags"
+
+
+@pytest.mark.parametrize("start,label,address,index,backend", [
+    (0, "LM Studio", "http://localhost:1234", 1, "openai"),
+    (1, "Ollama", LOCAL, 0, "ollama"),
+])
+def test_menu_matches_the_server_found(window, start, label, address, index, backend):
+    window.backend_combo.setCurrentIndex(start)
+    window._refresh_timer.stop()
+    window._refresh_models()
+    url = window.ollama_url.text()
+    window._apply_models(window._model_check, url, (["m"], label, address))
+    assert window.backend_combo.currentIndex() == index
+    assert window.backend == backend == window.settings.value("backend")
+    assert window.ollama_url.text() == address
+    assert _models(window) == ["m"]
+    assert not window._refresh_timer.isActive()  # no second search
+    assert label in window.status_label.text()
+
+
+def test_menu_is_kept_when_nothing_answers(window):
+    window.backend_combo.setCurrentIndex(1)
+    window._refresh_timer.stop()
+    window._refresh_models()
+    url = window.ollama_url.text()
+    window._apply_models(window._model_check, url, ([], "", url))
+    assert window.backend_combo.currentIndex() == 1
+    assert window.backend == "openai"

@@ -4158,7 +4158,9 @@ class PhotoScribe(QMainWindow):
             self.model_combo.clear()
             self._refresh_timer.start(100)
 
-        # Persist the choice
+        self._save_backend(index)
+
+    def _save_backend(self, index):
         backend_map = {0: "ollama", 1: "openai", 2: "openai_api"}
         self.backend = backend_map.get(index, "ollama")
         self.settings.setValue("backend", self.backend)
@@ -4727,6 +4729,7 @@ class PhotoScribe(QMainWindow):
             self.ollama_url.setText(connected_url)
 
         if model_names:
+            self._match_backend_menu(backend_label)
             # Sort: prefer gemma models first, then alphabetical
             model_names = sorted(
                 model_names,
@@ -4755,6 +4758,21 @@ class PhotoScribe(QMainWindow):
                 "  LM Studio default: http://localhost:1234"
             )
             self.model_combo.clear()
+
+    def _match_backend_menu(self, label):
+        """Select the kind of server that answered: requests are sent in that
+        backend's format, so a mismatch makes generation fail."""
+        index = 0 if label == "Ollama" else 1
+        if self.backend_combo.currentIndex() == index:
+            return
+        # Without the signal, which would reset the address and look again
+        self.backend_combo.blockSignals(True)
+        self.backend_combo.setCurrentIndex(index)
+        self.backend_combo.blockSignals(False)
+        self._save_backend(index)
+        message = f"Found {label}, so the backend was changed to match."
+        self.log(message)
+        self.status_label.setText(message)
 
     # ── File handling ──
 
