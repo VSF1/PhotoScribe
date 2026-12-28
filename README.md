@@ -239,6 +239,8 @@ This is a **false positive**. The installer is built with PyInstaller, whose lau
 
 ## For developers
 
+Requirements, architecture, design decisions and the development guide are in [docs/](docs/README.md).
+
 If you'd rather run from source (Windows/Linux or to contribute):
 
 ```bash
