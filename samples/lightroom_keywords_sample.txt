@@ -1,0 +1,62 @@
+Animals
+	Birds
+		Egret
+		Fairywren
+			{fairy wren}
+			{blue wren}
+		Gull
+			{seagull}
+			{sea gull}
+		Pelican
+	Dog
+		{puppy}
+	Horse
+	Turkey
+[Colours]
+	Black and White
+		{monochrome}
+		{B&W}
+	Blue
+	Grey
+	Orange
+Food
+	Fruit
+		Apple
+		Orange
+			{mandarin}
+Landscape
+	Beach
+		{seaside}
+		{shore}
+	Cliff
+	Forest
+		{woodland}
+	Harbour
+	Mountain
+	Waterfall
+[Light]
+	Backlight
+		{backlit}
+	Golden Hour
+	Long Exposure
+	Sunrise
+		{dawn}
+	Sunset
+		{dusk}
+People
+	Child
+	Crowd
+	Portrait
+Places
+	Australia
+		New South Wales
+			{NSW}
+			Berry
+			Gerroa
+	Turkey
+		Istanbul
+Weather
+	Cloud
+	Fog
+		{mist}
+	Storm

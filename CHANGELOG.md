@@ -2,6 +2,13 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.2] — 2026-12-28
+
+### Added
+- **Match keywords to your Lightroom keyword list.** Import the file from Lightroom Classic's *Metadata → Export Keywords* in the Keywords tab. Generated keywords are then translated to yours by name, synonym, plural or spelling, and written with their full hierarchy (`Animals|Birds|Gull`). A word that fits several keywords is never guessed. Words with no match are listed in the Log.
+- **Strict mode** writes only keywords that are in the list. If none match, the keywords already in the file are kept.
+- When appending, a keyword the file already has without its hierarchy now gets it.
+
 ## [1.8.5.1] — 2026-12-28
 
 ### Changed
