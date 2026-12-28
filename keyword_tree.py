@@ -3,6 +3,10 @@
 Reads the text file written by Lightroom Classic's Metadata > Export Keywords:
 one keyword per line, tab-indented under its parent, with synonyms in {braces}
 and keywords that are left out of exported photos in [brackets].
+
+Also reads the CSV form: a header row, then four Y/N columns (include on
+export, export containing keywords, export synonyms, person) followed by the
+same indented keyword.
 """
 import itertools
 import os
@@ -25,6 +29,28 @@ _IRREGULAR = {
     "children": "child", "men": "man", "women": "woman", "geese": "goose",
     "mice": "mouse", "feet": "foot", "teeth": "tooth",
 }
+
+
+_CSV_ROW = re.compile(r"([YN]?),[YN]?,[YN]?,[YN]?,(.*)")
+
+
+def _csv_to_text(text):
+    """The CSV form as the plain text form, or the text unchanged if it isn't
+    one. Recognised by its rows, as the header's wording may vary."""
+    lines = [line for line in text.splitlines() if line.strip()]
+    rows = [_CSV_ROW.fullmatch(line) for line in lines[1:]]
+    if not rows or not all(rows):
+        return text
+    out = []
+    for row in rows:
+        include, name = row.groups()  # a name may contain unquoted commas
+        if len(name) > 1 and name[0] == name[-1] == '"':
+            name = name[1:-1].replace('""', '"')
+        word = name.strip()
+        if include == "N" and not word.startswith("["):
+            name = name.replace(word, f"[{word}]", 1)
+        out.append(name)
+    return "\n".join(out)
 
 
 @dataclass(eq=False)
@@ -83,12 +109,12 @@ def _variants(text):
 class KeywordTree:
     def __init__(self, keywords):
         self.keywords = keywords
-        self._paths, self._exact, self._loose, self._names = {}, {}, {}, {}
+        self._paths, self._exact, self._loose = {}, {}, {}
+        self._groups = {id(kw.parent) for kw in keywords}  # have keywords below
         for kw in keywords:
             if kw.heading:
                 continue
             self._paths.setdefault(_fold(kw.path), kw)
-            self._add(self._names, _fold(kw.name), kw)
             for term in (kw.name, *kw.synonyms):
                 self._add(self._exact, _fold(term), kw)
                 for form in _variants(term):
@@ -108,7 +134,7 @@ class KeywordTree:
     def parse(cls, text):
         keywords, open_levels = [], []  # open_levels: [(indent, Keyword)]
         by_path = {}
-        for line in text.lstrip("\ufeff").splitlines():
+        for line in _csv_to_text(text.lstrip("\ufeff")).splitlines():
             name = line.strip()
             if not name:
                 continue
@@ -144,13 +170,20 @@ class KeywordTree:
         return tree
 
     def label(self, kw):
-        """How a keyword is shown: its name, or its full path if another
-        keyword has the same name."""
-        return kw.name if len(self._names[_fold(kw.name)]) == 1 else kw.path
+        """How a keyword is shown: its name, or its full path if the name
+        alone would mean something else or be ambiguous."""
+        return kw.name if self.match(kw.name).keyword is kw else kw.path
+
+    def _prefer_filed(self, found):
+        """Drop keywords lying loose at the top level (nothing above or below
+        them) when the same word is also filed under a parent."""
+        filed = [k for k in found if k.parent or id(k) in self._groups]
+        return filed or found
 
     def match(self, text):
         """Safest first: full path, exact name or synonym, then variants.
-        Several hits at one step means ambiguous, never a guess."""
+        Several hits at one step means ambiguous, never a guess, except that
+        a keyword in the hierarchy wins over a loose one."""
         text = str(text)
         if SEP in text:
             parts = SEP.join(_fold(p) for p in text.split(SEP))
@@ -160,6 +193,7 @@ class KeywordTree:
             found = []
             for form in _variants(text):
                 found += [k for k in self._loose.get(form, []) if k not in found]
+        found = self._prefer_filed(found)
         if len(found) == 1:
             return Match(found[0])
         return Match(candidates=found)

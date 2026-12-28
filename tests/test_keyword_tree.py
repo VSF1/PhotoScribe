@@ -43,11 +43,58 @@ class TestParse:
         assert len(t) == 3
         assert path_of(t, "c") == "A|B" and path_of(t, "D") == "D"
 
+    def test_csv_gives_the_same_tree_as_text(self, tree):
+        t = KeywordTree.load(SAMPLE.with_suffix(".csv"))
+        shape = [(k.path, k.synonyms, k.heading) for k in tree.keywords]
+        assert [(k.path, k.synonyms, k.heading) for k in t.keywords] == shape
+
+    def test_csv_details(self, tmp_path):
+        f = tmp_path / "k.csv"
+        f.write_bytes("\ufeffAny,Header,In,Another language,\r\n"
+                      "N,Y,Y,N,Private\r\n"          # no brackets
+                      "Y,Y,Y,N,\tLens, 50mm, old\r\n"  # unquoted commas
+                      'Y,Y,Y,N,"\tA ""b"", c"\r\n'
+                      ",,,,\t\t{syn}\r\n"
+                      "Y,Y,Y,Y,Someone\r\n".encode("utf-8"))
+        t = KeywordTree.load(f)
+        assert [k.path for k in t.keywords] == [
+            "Private", "Private|Lens, 50mm, old", 'Private|A "b", c', "Someone"]
+        assert path_of(t, "Private") is None
+        assert path_of(t, "syn") == 'Private|A "b", c'
+
     def test_empty_file_is_an_error(self, tmp_path):
         f = tmp_path / "k.txt"
         f.write_text("\n")
         with pytest.raises(ValueError):
             KeywordTree.load(f)
+
+
+class TestLooseDuplicates:
+    """Keywords at the top level that repeat one in the hierarchy."""
+
+    @pytest.fixture
+    def tree(self):
+        return KeywordTree.parse(
+            "[Nature]\n\tPlant\n\t\ttree\n\t\tforest\n\t\t\t{woods}\n"
+            "\tyellow\n[Colour]\n\tyellow\nPets\n\tdog\n"
+            "Animal\n\tPets\ntree\nwoods\nyellow\ntable\n")
+
+    def test_the_filed_keyword_wins(self, tree):
+        assert path_of(tree, "trees") == "Nature|Plant|tree"
+        assert path_of(tree, "woods") == "Nature|Plant|forest"
+        assert tree.pairs(["tree"], strict=True) == [("tree", "Nature|Plant|tree")]
+        assert tree.apply(["tree"], strict=True) == (["tree"], [])
+
+    def test_loose_keyword_is_used_when_it_is_the_only_one(self, tree):
+        assert path_of(tree, "tables") == "table"
+
+    def test_two_filed_keywords_are_still_ambiguous(self, tree):
+        assert [k.path for k in tree.match("yellow").candidates] == [
+            "Nature|yellow", "Colour|yellow"]
+
+    def test_a_top_level_group_is_not_loose(self, tree):
+        assert path_of(tree, "Pets") is None
+        assert len(tree.match("Pets").candidates) == 2
 
 
 class TestMatch:

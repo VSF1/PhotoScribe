@@ -120,9 +120,9 @@ Photos with embedded metadata share one ExifTool process in `-stay_open` mode. R
 
 ### Lightroom keyword list
 
-`KeywordTree` reads Lightroom's export, where tabs show the hierarchy, `{braces}` mark synonyms and `[brackets]` mark keywords left out of exports. PhotoScribe treats bracketed keywords as headings: they appear in paths but are never matched.
+`KeywordTree` reads Lightroom's export, where tabs show the hierarchy, `{braces}` mark synonyms and `[brackets]` mark keywords left out of exports. PhotoScribe treats bracketed keywords as headings: they appear in paths but are never matched. The CSV form adds four Y/N columns before the same indented keyword, and is converted to the text form before parsing.
 
-`match()` tries a full path, then an exact name or synonym, then plural and spelling variants. If one step finds several keywords, the word is ambiguous and stays unmatched.
+`match()` tries a full path, then an exact name or synonym, then plural and spelling variants. If one step finds several keywords, the word is ambiguous and stays unmatched. Keywords loose at the top level, with nothing above or below them, are ignored when the same word is also in the hierarchy.
 
 Keywords are translated twice:
 

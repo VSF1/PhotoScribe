@@ -28,3 +28,5 @@ build/
 
 # App settings (user-specific)
 *.ini
+
+samples/Lightroom Keywords.csv

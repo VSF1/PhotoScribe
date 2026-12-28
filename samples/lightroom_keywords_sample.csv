@@ -1,0 +1,63 @@
+Include On Export,Export Containing Keywords,Export Synonyms,Person Type Keyword,
+Y,Y,Y,N,Animals
+Y,Y,Y,N,	Birds
+Y,Y,Y,N,		Egret
+Y,Y,Y,N,		Fairywren
+,,,,			{fairy wren}
+,,,,			{blue wren}
+Y,Y,Y,N,		Gull
+,,,,			{seagull}
+,,,,			{sea gull}
+Y,Y,Y,N,		Pelican
+Y,Y,Y,N,	Dog
+,,,,		{puppy}
+Y,Y,Y,N,	Horse
+Y,Y,Y,N,	Turkey
+N,Y,Y,N,[Colours]
+Y,Y,Y,N,	Black and White
+,,,,		{monochrome}
+,,,,		{B&W}
+Y,Y,Y,N,	Blue
+Y,Y,Y,N,	Grey
+Y,Y,Y,N,	Orange
+Y,Y,Y,N,Food
+Y,Y,Y,N,	Fruit
+Y,Y,Y,N,		Apple
+Y,Y,Y,N,		Orange
+,,,,			{mandarin}
+Y,Y,Y,N,Landscape
+Y,Y,Y,N,	Beach
+,,,,		{seaside}
+,,,,		{shore}
+Y,Y,Y,N,	Cliff
+Y,Y,Y,N,	Forest
+,,,,		{woodland}
+Y,Y,Y,N,	Harbour
+Y,Y,Y,N,	Mountain
+Y,Y,Y,N,	Waterfall
+N,Y,Y,N,[Light]
+Y,Y,Y,N,	Backlight
+,,,,		{backlit}
+Y,Y,Y,N,	Golden Hour
+Y,Y,Y,N,	Long Exposure
+Y,Y,Y,N,	Sunrise
+,,,,		{dawn}
+Y,Y,Y,N,	Sunset
+,,,,		{dusk}
+Y,Y,Y,N,People
+Y,Y,Y,N,	Child
+Y,Y,Y,N,	Crowd
+Y,Y,Y,N,	Portrait
+Y,Y,Y,N,Places
+Y,Y,Y,N,	Australia
+Y,Y,Y,N,		New South Wales
+,,,,			{NSW}
+Y,Y,Y,N,			Berry
+Y,Y,Y,N,			Gerroa
+Y,Y,Y,N,	Turkey
+Y,Y,Y,N,		Istanbul
+Y,Y,Y,N,Weather
+Y,Y,Y,N,	Cloud
+Y,Y,Y,N,	Fog
+,,,,		{mist}
+Y,Y,Y,N,	Storm

@@ -126,7 +126,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 ## 14. Translate keywords in code, from Lightroom's export
 
-**Decision.** Let the model suggest keywords freely, then match them to the user's exported Lightroom list. Never guess between several matches.
+**Decision.** Let the model suggest keywords freely, then match them to the user's exported Lightroom list. Never guess between several matches, except that a keyword in the hierarchy wins over a loose top-level one: loose ones are usually unsorted duplicates, and treating them as rivals blocked many common words.
 
 **Why.** Large lists don't fit in a prompt, and small models follow them poorly. Matching in code is predictable and easy to test. The exported file avoids touching the Lightroom catalogue.
 
