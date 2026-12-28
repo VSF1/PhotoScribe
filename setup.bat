@@ -1,6 +1,6 @@
 @echo off
 setlocal enabledelayedexpansion
-REM PhotoScribe - Install & Launch Script for Windows
+REM PhotoScribe - Setup Script for Windows (installs only; install.bat also launches)
 REM Requires Python 3.10-3.14 (64-bit) installed and in PATH
 
 echo.
@@ -89,7 +89,7 @@ if errorlevel 1 (
     echo  Download from: https://ollama.com/download
     echo.
     echo  After installing, open a new command prompt and run:
-    echo    ollama pull gemma3:12b
+    echo    ollama pull gemma4:12b-it-qat
     echo.
 ) else (
     echo  [OK] Ollama found
