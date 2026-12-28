@@ -2,6 +2,11 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.6] — 2026-12-28
+
+### Changed
+- Processing times of a minute or more are also shown in minutes and hours, for example `5410.0s (1h 30m 10s)`. The time left now includes seconds when it is over an hour.
+
 ## [1.8.5.5] — 2026-12-28
 
 ### Changed

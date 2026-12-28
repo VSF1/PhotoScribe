@@ -1,15 +1,18 @@
 """Photos show in Results as they finish, without disturbing the user."""
 import threading
+from types import SimpleNamespace
 
 import pytest
 
-from photoscribe import OllamaWorker, PhotoItem, PhotoMetadata, PhotoScribe
+from photoscribe import (OllamaWorker, PhotoItem, PhotoMetadata, PhotoScribe,
+                         format_duration, format_seconds)
 
 
 @pytest.fixture
 def window(qtbot):
     w = PhotoScribe()
     qtbot.addWidget(w)
+    w.auto_write_check.setChecked(False)  # may be saved by another test
     w.photos = [PhotoItem(f"/x/{n}.jpg", f"{n}.jpg") for n in "abcd"]
     w._refresh_photo_table()
     yield w
@@ -151,3 +154,24 @@ def test_clear_all_drops_posts_being_written(window):
     window._clear_all()
     window._on_posts_result(0, PhotoMetadata(posts={"instagram": "x"}))
     assert window.photos == [] and window.results_table.rowCount() == 0
+
+
+@pytest.mark.parametrize("seconds,readable,full", [
+    (8.24, "8s", "8.2s"),
+    (60, "1m 0s", "60.0s (1m 0s)"),
+    (90.4, "1m 30s", "90.4s (1m 30s)"),
+    (3599.7, "1h 0m 0s", "3599.7s (1h 0m 0s)"),
+    (5410, "1h 30m 10s", "5410.0s (1h 30m 10s)"),
+])
+def test_durations(seconds, readable, full):
+    assert format_duration(seconds) == readable
+    assert format_seconds(seconds) == full
+
+
+def test_batch_time_is_shown_both_ways(window):
+    finish(window, 0, "A")
+    window.worker = SimpleNamespace(
+        batch_processed=1, batch_total_time=5410.0, batch_avg_time=8.24)
+    window._on_finished()
+    assert window.photo_count_label.text().endswith(
+        "in 5410.0s (1h 30m 10s), average 8.2s per photo")
