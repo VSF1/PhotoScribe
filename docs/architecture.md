@@ -31,6 +31,7 @@ flowchart LR
 | `photoscribe.py` | Almost all of the app: helpers, workers, ExifTool access and the window |
 | `collapsible_groupbox.py` | The collapsible card used in Settings |
 | `keyword_tree.py` | Reads a Lightroom keyword list and matches words to it. Has no Qt code |
+| `secret_store.py` | Saves the API key in the system keyring |
 | `samples/` | A sample keyword list, also used by the tests |
 | `prompt_skills/*.txt` | Prompt fragments loaded at start-up |
 | `style.qss`, `style_light.qss` | Dark and light themes |
@@ -88,12 +89,17 @@ Fragments used from `prompt_skills/`:
 |---|---|
 | `context.txt` | `{context}` |
 | `location_ground_truth.txt` | none |
+| `location.txt` | `{location}` |
+| `people_named.txt` | `{persons}` |
+| `people_generic.txt` | none |
+| `existing_keywords.txt` (8 or fewer) | `{existing_keywords}` |
+| `existing_keywords_many.txt` (more than 8) | `{existing_keywords}` |
 | `face_tags.txt` | `{names}` |
 | `keyword_vocabulary.txt` | `{vocabulary}` |
 | `anti_confabulation.txt` | none |
 | `output_format.txt` | `{format}`, filled with the fields requested |
 
-`location.txt`, `people_named.txt`, `people_generic.txt` and `existing_keywords.txt` are loaded but not used. Those texts are still in `_build_prompt()`, so editing the files has no effect.
+Changes take effect the next time the app starts. The texts for the photo's date, output styles and social posts are still in `photoscribe.py`.
 
 ## Writing metadata
 
@@ -129,7 +135,8 @@ Before each run, the window reloads the file if it has changed. In strict mode, 
 
 | Data | Where |
 |---|---|
-| Settings, presets, vocabulary, API key | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store |
+| API key | The system keyring, through `secret_store.py`. Settings only record that there is one |
+| Settings, presets, vocabulary | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store |
 | Lightroom keyword list | The exported file, where the user saved it. Settings hold only its path |
 | Results in progress | `.photoscribe_progress.json` in the first photo's folder |
 | Final metadata | The photo or its `.xmp` sidecar |

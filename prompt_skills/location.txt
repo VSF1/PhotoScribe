@@ -1,1 +1,1 @@
-Location: this photo was taken at {location}.
+Location: this photo was taken at {location}. This is accurate information that has been provided to you, not a guess — name this place in the title AND in the caption, and include it in the keywords. Use the recognisable place name (the town, suburb, or locality) rather than a street address or house number.

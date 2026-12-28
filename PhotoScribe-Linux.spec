@@ -4,7 +4,7 @@
 
 import re
 import sys
-from PyInstaller.utils.hooks import collect_all, collect_data_files
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
 
 # Single source of truth: read the version from photoscribe.py
 APP_VERSION = re.search(
@@ -31,7 +31,7 @@ a = Analysis(
     ['photoscribe.py'],
     pathex=[],
     binaries=rawpy_binaries + heif_binaries,
-    datas=pyside6_datas + rawpy_datas + heif_datas + [
+    datas=pyside6_datas + rawpy_datas + heif_datas + copy_metadata('keyring') + [
         ('style.qss', '.'),
         ('style_light.qss', '.'),
         ('logo.png', '.'),
@@ -41,6 +41,8 @@ a = Analysis(
     hiddenimports=(
         rawpy_hiddenimports
         + heif_hiddenimports
+        # keyring finds its backends at run time, through its metadata
+        + collect_submodules('keyring.backends')
         + [
             # PySide6 modules we actually use
             'PySide6.QtCore',

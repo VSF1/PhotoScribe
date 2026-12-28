@@ -234,6 +234,30 @@ QLabel#statusLabel {
     color: #888;
     font-size: 11px;
 }
+DropZone {
+    border: 2px dashed #3a3a42;
+    border-radius: 12px;
+    background-color: #1e1e22;
+}
+DropZone:hover {
+    border-color: #e8a23a;
+    background-color: #222226;
+}
+DropZone[dragging="true"] {
+    border: 2px solid #e8a23a;
+    background-color: #2b2418;
+}
+QLabel#dropIcon {
+    font-size: 22px;
+    background-color: #232326;
+    border: 1px solid #2f2f35;
+    border-radius: 10px;
+    padding: 8px;
+}
+QLabel#dropFormats {
+    color: #56545a;
+    font-size: 11px;
+}
 QLabel#dropLabel {
     color: #666;
     font-size: 15px;
