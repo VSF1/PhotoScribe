@@ -17,6 +17,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 | [11](#11-keep-themes-in-stylesheet-files) | Keep themes in stylesheet files | Fork |
 | [12](#12-leave-fields-alone-if-they-werent-generated) | Leave fields alone if they weren't generated | Fork |
 | [13](#13-add-a-fourth-number-to-the-upstream-version) | Add a fourth number to the upstream version | Fork |
+| [14](#14-translate-keywords-in-code-from-lightrooms-export) | Translate keywords in code, from Lightroom's export | Fork |
 
 ## 1. Run the AI locally by default
 
@@ -121,3 +122,13 @@ The main design choices, with their reasons and costs. The reasons come from the
 **Why.** It shows which upstream release is included and avoids using the same version for different code.
 
 **Cost.** The version must be updated in both `photoscribe.py` and `CHANGELOG.md`.
+
+## 14. Translate keywords in code, from Lightroom's export
+
+**Decision.** Let the model suggest keywords freely, then match them to the user's exported Lightroom list. Never guess between several matches.
+
+**Why.** Large lists don't fit in a prompt, and small models follow them poorly. Matching in code is predictable and easy to test. The exported file avoids touching the Lightroom catalogue.
+
+**Cost.** The list must be exported again when it changes. Words with a similar meaning aren't matched unless they are synonyms in the list.
+
+**Not built yet.** Mapping unmatched words from a review screen, and suggestions from a local embedding model. Those should stay suggestions, because related words such as "heron" and "egret" aren't the same thing.

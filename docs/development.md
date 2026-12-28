@@ -36,6 +36,7 @@ On GitHub, the **Run Tests** workflow covers Linux, macOS and Windows, but only 
 | A generation option | Add the widget in `_init_ui`, load and save it, add it to `_worker_settings()` and to `OllamaWorker.__init__` |
 | Shared prompt text | Edit the file in `prompt_skills/`, after checking it is [in use](architecture.md#what-goes-into-the-prompt) |
 | How metadata is written | Change `_embedded_args()` for photos and `_write_sidecar()` for sidecars, and test both |
+| Keyword matching | Change `keyword_tree.py` and test it with `tests/test_keyword_tree.py` |
 | Colours | Edit both `.qss` files |
 | A file the app loads | Add it to `datas` in all three `.spec` files |
 

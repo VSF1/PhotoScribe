@@ -186,6 +186,20 @@ Tick any of Instagram, Facebook, Threads / Bluesky, Mastodon and Alt text under 
 
 If you need consistent keywording across your catalogue, paste in your keyword list (one per line, or comma-separated). The AI will prefer terms from your vocabulary where applicable. You can also load a vocabulary from a text file.
 
+### Lightroom keyword list
+
+If you keep a structured keyword list in Lightroom Classic, PhotoScribe can use it instead of adding new tags:
+
+1. In Lightroom, choose **Metadata → Export Keywords**.
+2. In PhotoScribe's **Keywords** tab, press **Import Lightroom Keywords…** and pick that file.
+3. Tick **Strict** if only keywords from the list should ever be written.
+
+Generated keywords are matched to yours by name, synonym, plural or British/American spelling, so "seagulls" becomes your `Gull`, stored as `Animals|Birds|Gull`. After generating, the **Log** lists the words that didn't match. Adding the useful ones to Lightroom as keywords or synonyms improves the next run: export to the same file and PhotoScribe picks up the changes.
+
+If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Type the full path in Results, for example `Food|Fruit|Orange`.
+
+Try it on a few copies first and check the result in Lightroom. There is a [sample list](samples/lightroom_keywords_sample.txt) to experiment with.
+
 ### Options
 
 - **Create backup files** — makes a `.original` copy of each file before writing. On by default. Turn it off once you trust the workflow

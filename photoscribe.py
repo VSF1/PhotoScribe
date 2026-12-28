@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.1"
+APP_VERSION = "1.8.5.2"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -80,6 +80,7 @@ from PySide6.QtGui import (
 )
 
 from collapsible_groupbox import CollapsibleGroupBox
+from keyword_tree import KeywordTree
 
 
 # ─────────────────────────────────────────────────────────
@@ -688,7 +689,13 @@ class PhotoMetadata:
     # already has rather than blanking it.
     skipped_fields: list = field(default_factory=list)
 
+    # [(plain name, hierarchical path)] worked out from the Lightroom keyword
+    # list just before writing. None: no list, so write the keywords as they are.
+    keyword_pairs: Optional[list] = None
+
     def leaves_alone(self, name):
+        if name == "keywords" and self.keyword_pairs == []:
+            return True  # none are in the list: don't blank the file's own
         return name in self.skipped_fields and not getattr(self, name)
 
 @dataclass
@@ -885,7 +892,8 @@ class OllamaWorker(QThread):
                  gps_overwrite=False,
                  exif_date=False, has_manual_date=False,
                  file_style="catalogue", post_targets=None, first_person=False,
-                 posts_only=False, skip_complete=False, force_paths=None):
+                 posts_only=False, skip_complete=False, force_paths=None,
+                 keyword_tree=None, strict_keywords=False):
         super().__init__()
         self.photos = photos
         self.model = model
@@ -932,6 +940,11 @@ class OllamaWorker(QThread):
         # user asked to regenerate are never left out.
         self.skip_complete = skip_complete and not self.posts_only
         self.force_paths = set(force_paths or [])
+        # Lightroom keyword list that generated keywords are translated to.
+        # Strict drops anything that isn't in it.
+        self.keyword_tree = keyword_tree
+        self.strict_keywords = strict_keywords and keyword_tree is not None
+        self._unmatched = {}  # word -> times seen, for the summary
         self._last_rate = None
         self._logged_no_location = False
         self.generate_title = generate_title
@@ -1318,7 +1331,24 @@ class OllamaWorker(QThread):
                 if kw.lower() not in seen:
                     seen.add(kw.lower())
                     out.append(kw)
+        if self.keyword_tree:
+            out, unmatched = self.keyword_tree.apply(out, self.strict_keywords)
+            for word, meanings in unmatched:
+                key = word.lower()
+                if meanings:
+                    key += f" (could be {' or '.join(meanings)})"
+                self._unmatched[key] = self._unmatched.get(key, 0) + 1
         return out
+
+    def _log_unmatched(self):
+        """List the words the Lightroom keyword list didn't cover."""
+        if not self._unmatched:
+            return
+        ranked = sorted(self._unmatched.items(), key=lambda kv: (-kv[1], kv[0]))
+        action = "left out" if self.strict_keywords else "kept as new keywords"
+        self.log_message.emit(
+            f"Not matched to your Lightroom keywords ({action}):\n"
+            + "\n".join(f"  {word} × {n}" for word, n in ranked))
 
     # ── Response parsing (tolerant of small-model malformations) ──
 
@@ -1766,6 +1796,12 @@ class OllamaWorker(QThread):
                                 posts=posts,
                                 skipped_fields=self._unwanted_fields(),
                             )
+                            if (self.strict_keywords and not meta.keywords
+                                    and self.generate_keywords
+                                    and (data.get("keywords") or face_tags)):
+                                # Nothing matched. Don't let the write blank
+                                # the keywords already in the file.
+                                meta.skipped_fields.append("keywords")
                         self._check_speed()
                         break
 
@@ -1790,6 +1826,8 @@ class OllamaWorker(QThread):
                     tb_str = traceback.format_exc()
                     self.log_message.emit(f"Error processing {photo.filename}:\n{tb_str}")
                     self.result.emit(i, f"Error: {e}")
+
+        self._log_unmatched()
 
         # Batch timing summary (read by the UI in _on_finished)
         self.batch_total_time = time.monotonic() - batch_start
@@ -1898,6 +1936,32 @@ class MetadataWriter:
         ExifTool's JSON or a model response and would break .lower()/.strip()."""
         return [str(k).strip() for k in (kws or [])
                 if k is not None and str(k).strip()]
+
+    @staticmethod
+    def _keyword_pairs(metadata):
+        """(plain name, hierarchical path) for each keyword to write."""
+        if metadata.keyword_pairs is not None:
+            return metadata.keyword_pairs
+        return [(k, k) for k in MetadataWriter._norm_keywords(metadata.keywords)]
+
+    @staticmethod
+    def _append_keyword_args(tag, pairs, existing):
+        """Arguments that add keywords to a file that keeps its own. tag is
+        the plain XMP tag. A keyword the file already has still gets its
+        hierarchical path, in place of an entry without one."""
+        have = {k.lower() for k in existing}
+        hier = "-XMP-lr:HierarchicalSubject"
+        args = []
+        for name, path in pairs:
+            new = name.lower() not in have
+            if new:
+                args.append(f"{tag}+={name}")
+            if path != name:
+                # -= first, so a path that's already there isn't doubled
+                args += [f"{hier}-={name}", f"{hier}-={path}", f"{hier}+={path}"]
+            elif new:
+                args.append(f"{hier}+={name}")
+        return args
 
     @staticmethod
     def read_existing_metadata(filepath, strict=False):
@@ -2222,23 +2286,26 @@ class MetadataWriter:
         # Keywords. ExifTool processes args in order, so a bare = clears the
         # list and the assignments after it build the new one. IPTC is rebuilt
         # even when appending, so old keywords are re-encoded as UTF-8 too.
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
+        pairs = MetadataWriter._keyword_pairs(metadata)
         args.append("-IPTC:Keywords=")
         if append_keywords:
             existing_lower = {k.lower() for k in existing_keywords}
-            kw_list = [kw for kw in kw_list if kw.lower() not in existing_lower]
             for kw in existing_keywords:
                 args.append(f"-IPTC:Keywords={kw}")
-            op = "+="
+            for name, _ in pairs:
+                if name.lower() not in existing_lower:
+                    args.append(f"-IPTC:Keywords={name}")
+            args += MetadataWriter._append_keyword_args(
+                "-XMP:Subject", pairs, existing_keywords)
         else:
             args.append("-XMP:Subject=")
             args.append("-XMP-lr:HierarchicalSubject=")
-            op = "="
-        for kw in kw_list:
-            args.append(f"-IPTC:Keywords={kw}")
-            args.append(f"-XMP:Subject{op}{kw}")
-            # darktable only reads keywords from here
-            args.append(f"-XMP-lr:HierarchicalSubject{op}{kw}")
+            for name in dict.fromkeys(name for name, _ in pairs):
+                args.append(f"-IPTC:Keywords={name}")
+                args.append(f"-XMP:Subject={name}")
+            for _, path in pairs:
+                # darktable only reads keywords from here
+                args.append(f"-XMP-lr:HierarchicalSubject={path}")
         return args
 
     @staticmethod
@@ -2317,13 +2384,10 @@ class MetadataWriter:
         text = text_to_write("caption", metadata, caption, caption_mode)
         args.append(f"-XMP-dc:Description={caption if text is None else text}")
 
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
+        pairs = MetadataWriter._keyword_pairs(metadata)
         if append_keywords:
-            existing_lower = {k.lower() for k in existing_keywords}
-            for kw in kw_list:
-                if kw.lower() not in existing_lower:
-                    args.append(f"-XMP-dc:Subject+={kw}")
-                    args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
+            args += MetadataWriter._append_keyword_args(
+                "-XMP-dc:Subject", pairs, existing_keywords)
         else:
             # Replace: clear existing keywords in a separate pass first — a
             # single "-Subject= ... +=" pass doesn't reliably clear a list tag
@@ -2334,9 +2398,10 @@ class MetadataWriter:
                      "-XMP-lr:HierarchicalSubject=", str(xmp_path)],
                     capture_output=True, text=True, timeout=15
                 )
-            for kw in kw_list:
-                args.append(f"-XMP-dc:Subject+={kw}")
-                args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
+            for name in dict.fromkeys(name for name, _ in pairs):
+                args.append(f"-XMP-dc:Subject+={name}")
+            for _, path in pairs:
+                args.append(f"-XMP-lr:HierarchicalSubject+={path}")
 
         # GPS coordinates — only write if supplied and not already present
         if gps_coords:
@@ -3633,6 +3698,42 @@ class PhotoScribe(QMainWindow):
         kw_btn_row.addStretch()
         kw_layout.addLayout(kw_btn_row)
 
+        lr_group = QGroupBox("LIGHTROOM KEYWORD LIST")
+        lr_layout = QVBoxLayout(lr_group)
+        lr_desc = QLabel(
+            "Optional: match generated keywords to your own Lightroom keywords, "
+            "including their hierarchy and synonyms. In Lightroom Classic, choose "
+            "Metadata → Export Keywords, then import that file here. If you "
+            "export to the same file again, the changes are picked up."
+        )
+        lr_desc.setWordWrap(True)
+        lr_desc.setStyleSheet("color: #7e7c78; font-size: 12px;")
+        lr_layout.addWidget(lr_desc)
+        lr_row = QHBoxLayout()
+        lr_import_btn = QPushButton("Import Lightroom Keywords…")
+        lr_import_btn.clicked.connect(self._import_keyword_tree)
+        lr_row.addWidget(lr_import_btn)
+        self.remove_tree_btn = QPushButton("Remove")
+        self.remove_tree_btn.clicked.connect(lambda: self._set_keyword_tree(""))
+        lr_row.addWidget(self.remove_tree_btn)
+        self.keyword_tree_label = QLabel()
+        lr_row.addWidget(self.keyword_tree_label, 1)
+        lr_layout.addLayout(lr_row)
+        self.strict_keywords_check = QCheckBox(
+            "Strict: only write keywords that are in this list")
+        self.strict_keywords_check.setToolTip(
+            "Leaves out generated keywords, names from face tags and keywords\n"
+            "typed in Results if they aren't in the list. Anything left out is\n"
+            "shown in the Log. Keywords already in a file aren't affected when\n"
+            "appending."
+        )
+        lr_layout.addWidget(self.strict_keywords_check)
+        kw_layout.addWidget(lr_group)
+        self._keyword_tree = None
+        self._keyword_tree_path = ""
+        self._keyword_tree_mtime = None
+        self._update_keyword_tree_ui()
+
         self.tabs.addTab(keywords_tab, "Keywords")
 
         # ── Folder Presets Tab ──
@@ -4092,6 +4193,9 @@ class PhotoScribe(QMainWindow):
         keywords_vocab = self.settings.value("keywords_vocab", "")
         if keywords_vocab:
             self.keywords_edit.setPlainText(keywords_vocab)
+        self.strict_keywords_check.setChecked(
+            self.settings.value("strict_keywords", "false") == "true")
+        self._set_keyword_tree(str(self.settings.value("keyword_tree_path", "") or ""))
         # apply theme settings
         self.current_theme = self.settings.value("theme", "dark")
         self._apply_theme()
@@ -4212,6 +4316,10 @@ class PhotoScribe(QMainWindow):
         self.settings.setValue("photographer", self.context_fields["ctx_photographer"].text())
         # keywords
         self.settings.setValue("keywords_vocab", self.keywords_edit.toPlainText())
+        self.settings.setValue("keyword_tree_path", self._keyword_tree_path)
+        self.settings.setValue(
+            "strict_keywords",
+            "true" if self.strict_keywords_check.isChecked() else "false")
         # save current theme
         self.settings.setValue("theme", self.current_theme)
         self._save_folder_presets()
@@ -4309,6 +4417,8 @@ class PhotoScribe(QMainWindow):
             generate_caption=self.generate_caption_check.isChecked(),
             generate_keywords=self.generate_keywords_check.isChecked(),
             keywords_list=self._get_keywords_list(),
+            keyword_tree=self._keyword_tree,
+            strict_keywords=self._strict_keywords(),
             backend=getattr(self, "backend", "ollama"),
             # Each post adds a few hundred tokens of output on top.
             max_tokens=base + 300 * len(post_targets),
@@ -5307,6 +5417,8 @@ class PhotoScribe(QMainWindow):
         if not pending:
             self.status_label.setText("All photos already processed")
             return
+        if not self._keyword_tree_ready():
+            return
 
         self.generate_btn.setVisible(False)
         self.stop_btn.setVisible(True)
@@ -5623,6 +5735,30 @@ class PhotoScribe(QMainWindow):
         completed = [p for p in self.photos if p.status == "done" and p.metadata]
         if not completed:
             return
+        if not self._keyword_tree_ready():
+            return
+
+        # Translate here as well as when generating, so keywords typed in
+        # Results, imported from CSV or generated earlier are covered too.
+        tree, strict = self._keyword_tree, self._strict_keywords()
+        left_out = {}
+        for p in completed:
+            words = MetadataWriter._norm_keywords(p.metadata.keywords)
+            p.metadata.keyword_pairs = (
+                tree.pairs(words, strict) if tree and words else None)
+            if tree and strict:
+                for word, _ in tree.apply(words, strict)[1]:
+                    left_out.setdefault(word.lower(), word)
+        strict_note = ""
+        if left_out:
+            names = sorted(left_out.values(), key=str.lower)
+            self.log("Not in your Lightroom keywords, so not written: "
+                     + ", ".join(names))
+            strict_note = (
+                f"\nNot in your Lightroom keywords, so not written: "
+                + ", ".join(names[:10])
+                + (f" and {len(names) - 10} more (see Log)"
+                   if len(names) > 10 else "") + ".")
 
         use_sidecar = self.sidecar_check.isChecked()
         adobe_naming = self.sidecar_naming_combo.currentIndex() == 0
@@ -5654,7 +5790,7 @@ class PhotoScribe(QMainWindow):
                 f"{'Keywords will be appended to existing.' if self.append_keywords_check.isChecked() else 'Keywords will replace existing.'}\n"
                 f"Existing titles: {self.text_mode_combos['title'].currentText().lower()}.\n"
                 f"Existing captions: {self.text_mode_combos['caption'].currentText().lower()}."
-                f"{sidecar_note}{gps_note}",
+                f"{sidecar_note}{gps_note}{strict_note}",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes
             )
@@ -5865,6 +6001,66 @@ class PhotoScribe(QMainWindow):
         self.status_label.setText(f"CSV imported: {matched} matched, {len(unmatched)} unmatched")
 
     # ── Keywords loading ──
+
+    # ── Lightroom keyword list ──
+
+    def _import_keyword_tree(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Import Lightroom Keywords", "",
+            "Text Files (*.txt);;All Files (*)")
+        if path:
+            self._set_keyword_tree(path)
+
+    def _set_keyword_tree(self, path):
+        self._keyword_tree = None
+        self._keyword_tree_mtime = None
+        self._keyword_tree_path = path
+        self._refresh_keyword_tree()
+
+    def _refresh_keyword_tree(self):
+        """Load the list, or load it again if the file has changed. A list
+        that was loaded stays in use if its file goes away."""
+        path = self._keyword_tree_path
+        if path:
+            try:
+                mtime = os.path.getmtime(path)
+                if self._keyword_tree is None or mtime != self._keyword_tree_mtime:
+                    self._keyword_tree = KeywordTree.load(path)
+                    self._keyword_tree_mtime = mtime
+                    self.log(f"Loaded {len(self._keyword_tree)} Lightroom "
+                             f"keywords from {path}")
+            except (OSError, ValueError) as e:
+                self.log(f"Could not read the Lightroom keyword list: {e}")
+        self._update_keyword_tree_ui()
+
+    def _update_keyword_tree_ui(self):
+        path = self._keyword_tree_path
+        if self._keyword_tree:
+            text = f"{len(self._keyword_tree)} keywords from {os.path.basename(path)}"
+        elif path:
+            text = f"Can't read {os.path.basename(path)}. See the Log."
+        else:
+            text = "No list imported"
+        self.keyword_tree_label.setText(text)
+        self.keyword_tree_label.setToolTip(path)
+        self.remove_tree_btn.setEnabled(bool(path))
+        self.strict_keywords_check.setEnabled(bool(path))
+
+    def _strict_keywords(self):
+        return bool(self._keyword_tree_path
+                    and self.strict_keywords_check.isChecked())
+
+    def _keyword_tree_ready(self):
+        """Refresh the list. False if strict is on but there's no list to be
+        strict about: carrying on would write unchecked keywords."""
+        self._refresh_keyword_tree()
+        if self._strict_keywords() and not self._keyword_tree:
+            msg = ("Can't read the Lightroom keyword list. Import it again, or "
+                   "turn off Strict in the Keywords tab.")
+            self.log(msg)
+            self.status_label.setText(msg)
+            return False
+        return True
 
     def _load_keywords(self):
         path, _ = QFileDialog.getOpenFileName(

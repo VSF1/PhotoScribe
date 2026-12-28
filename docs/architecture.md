@@ -30,6 +30,8 @@ flowchart LR
 |---|---|
 | `photoscribe.py` | Almost all of the app: helpers, workers, ExifTool access and the window |
 | `collapsible_groupbox.py` | The collapsible card used in Settings |
+| `keyword_tree.py` | Reads a Lightroom keyword list and matches words to it. Has no Qt code |
+| `samples/` | A sample keyword list, also used by the tests |
 | `prompt_skills/*.txt` | Prompt fragments loaded at start-up |
 | `style.qss`, `style_light.qss` | Dark and light themes |
 | `tests/` | Metadata, GPS and UI tests |
@@ -63,7 +65,7 @@ On close, the window asks for confirmation if a write is running, saves settings
 4. `_build_prompt()` assembles the text for that photo.
 5. The worker calls `/api/chat` for Ollama, or `/v1/chat/completions` for the other backends, with a JSON schema for the answer. If the server rejects an optional setting, the request is retried without it.
 6. `_parse_response()` reads the JSON and repairs common mistakes. An unusable answer is retried once with twice the token limit.
-7. Keywords are cleaned and matched to the vocabulary, face-tag names are added, and the result goes to the window.
+7. Keywords are cleaned and matched to the vocabulary, face-tag names are added, and the words are translated to the Lightroom keyword list if there is one. The result goes to the window.
 
 ### What goes into the prompt
 
@@ -102,6 +104,7 @@ Photos with embedded metadata share one ExifTool process in `-stay_open` mode. R
 | Title | `IPTC:ObjectName`, `XMP:Title` | `XMP-dc:Title` |
 | Caption | `IPTC:Caption-Abstract`, `XMP:Description`, `EXIF:ImageDescription` | `XMP-dc:Description` |
 | Keywords | `IPTC:Keywords`, `XMP:Subject`, `XMP-lr:HierarchicalSubject` | `XMP-dc:Subject`, `XMP-lr:HierarchicalSubject` |
+| Keyword hierarchy | `XMP-lr:HierarchicalSubject` holds the full path | The same |
 | Position | `GPSLatitude`, `GPSLongitude` and their references | `XMP-exif:GPSLatitude`, `XMP-exif:GPSLongitude` |
 
 `PhotoMetadata` also carries state that protects existing data:
@@ -109,11 +112,25 @@ Photos with embedded metadata share one ExifTool process in `-stay_open` mode. R
 - `title_base`, `title_written` and the caption equivalents record the original and last-written text, so "Add to existing" doesn't add to its own output.
 - `skipped_fields` lists fields that weren't generated. While they are empty, a write leaves them alone.
 
+### Lightroom keyword list
+
+`KeywordTree` reads Lightroom's export, where tabs show the hierarchy, `{braces}` mark synonyms and `[brackets]` mark keywords left out of exports. PhotoScribe treats bracketed keywords as headings: they appear in paths but are never matched.
+
+`match()` tries a full path, then an exact name or synonym, then plural and spelling variants. If one step finds several keywords, the word is ambiguous and stays unmatched.
+
+Keywords are translated twice:
+
+1. **When generating**, so Results shows the user's own keywords. A repeated name is shown as its full path.
+2. **When writing**, so typed, imported and earlier keywords are covered too. This fills `PhotoMetadata.keyword_pairs` with the plain name and path of each keyword.
+
+Before each run, the window reloads the file if it has changed. In strict mode, it stops if the list can't be read.
+
 ## Stored data
 
 | Data | Where |
 |---|---|
 | Settings, presets, vocabulary, API key | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store |
+| Lightroom keyword list | The exported file, where the user saved it. Settings hold only its path |
 | Results in progress | `.photoscribe_progress.json` in the first photo's folder |
 | Final metadata | The photo or its `.xmp` sidecar |
 
