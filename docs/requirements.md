@@ -1,0 +1,81 @@
+# Requirements
+
+These were written down from the behaviour of version 1.8.5.1, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+
+## Purpose
+
+PhotoScribe helps photographers caption and keyword many photos. It sends each photo to an AI model, lets the photographer review the result, and writes it into the file as standard metadata that Lightroom, Capture One, darktable, digiKam and similar software can read.
+
+## Functional requirements
+
+### Loading photos
+
+| ID | Requirement |
+|---|---|
+| F1 | Accept files and folders by drag and drop or by browsing. Folders are searched recursively. |
+| F2 | Support JPEG, TIFF, PNG, WebP, HEIC/HEIF and the RAW formats in `RAW_EXTENSIONS`. |
+| F3 | Offer to fill Location and Date/Time from dated folder names, without replacing anything the user typed. |
+| F4 | Restore results from an earlier session when the same folder is loaded again. |
+
+### Generating metadata
+
+| ID | Requirement |
+|---|---|
+| F5 | Generate a title, a caption and keywords for each photo. The user can switch each one off. |
+| F6 | Work with Ollama, with LM Studio and other OpenAI-compatible servers, and with the OpenAI API. |
+| F7 | Use the batch context, the photo's own date and place, existing keywords, and named people as input. |
+| F8 | Resolve date and place for each photo separately. A typed value wins, unless "Overwrite existing location with GPS data" is on and the photo has its own location. |
+| F9 | Match keywords to the user's vocabulary, using its exact spelling. |
+| F10 | Style the file's metadata for a catalogue, stock agencies or Flickr. |
+| F11 | Write optional social posts and alt text. These are never stored in the photo. |
+| F12 | Optionally skip photos that already have a title, a caption and keywords. |
+| F13 | Recommend a model that fits the computer's memory, and warn when generation is very slow. |
+
+### Reviewing and exchanging
+
+| ID | Requirement |
+|---|---|
+| F14 | Let the user edit every generated field before it is written. |
+| F15 | Export results to CSV and import edited results. |
+| F16 | Save prompt presets, and folder rules that apply a preset or keyword list. |
+
+### Writing metadata
+
+| ID | Requirement |
+|---|---|
+| F17 | Write IPTC and XMP into the photo, or into an XMP sidecar for RAW files. |
+| F18 | Support both sidecar names: `photo.xmp` and `photo.cr2.xmp`. Reuse an existing sidecar rather than create a second one. |
+| F19 | For an existing title or caption, let the user replace it, keep it or add to it. Let them replace or append keywords. |
+| F20 | Leave a field in the file unchanged if it was switched off for generation and is still empty. |
+| F21 | Add GPS from typed coordinates, a place lookup or a GPX track, but never replace a photo's own GPS. |
+| F22 | Report success, warnings or failure for each file. |
+
+## Quality requirements
+
+| ID | Requirement |
+|---|---|
+| Q1 | **Privacy.** With a local backend, photos stay on the computer. Sending a place name or coordinates to OpenStreetMap requires the user's consent. |
+| Q2 | **Data safety.** Backups are on by default. If existing text must be kept but can't be read, report an error and don't write. |
+| Q3 | **Responsiveness.** Loading, generation, writing and downloads run outside the UI thread. |
+| Q4 | **Robustness.** One failed photo doesn't stop the batch. Malformed model output is repaired or retried once. |
+| Q5 | **Text fidelity.** Accented text and line breaks survive writing. |
+| Q6 | **Portability.** Run on macOS, Windows and Linux with Python 3.10 or later. |
+
+## External dependencies
+
+- An AI backend with a model that can read images.
+- ExifTool, needed to read and write metadata. The Windows installer includes it. Without it the app can still generate and export.
+- The Python packages in [requirements.txt](../requirements.txt).
+
+## Out of scope
+
+- Identifying people by face. Names come only from tags already on the photo.
+- Cataloguing, searching or editing photos.
+- Publishing to social platforms.
+- A command-line mode or watched folders. CONTRIBUTING lists both as welcome additions.
+
+## Known gaps
+
+- The OpenAI API option sends photos to a cloud service. This conflicts with the "no data leaves your machine" promise in the README and with the CONTRIBUTING rule against cloud services, both inherited from upstream.
+- The API key is stored unencrypted in the app's settings.
+- If the configured server doesn't answer, the app also tries the default local ports, but it doesn't change the backend menu. When it connects to the other kind of server, generation fails until the user picks the matching backend.

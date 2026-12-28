@@ -35,6 +35,7 @@ a = Analysis(
         ('style.qss', '.'),
         ('style_light.qss', '.'),
         ('logo.png', '.'),
+        ('prompt_skills', 'prompt_skills'),
         ('collapsible_groupbox.py', '.'),
     ],
     hiddenimports=(

@@ -51,6 +51,33 @@ def make_jpeg(path):
     return path
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_settings(tmp_path_factory):
+    """Keep the test run away from the developer's real PhotoScribe settings.
+
+    The window loads its preferences on construction via
+    QSettings("PhotoScribe", "PhotoScribe"), and that constructor always opens
+    the native store (Qt ignores setDefaultFormat for it). So tests read, and
+    some once wrote, the live settings: they failed as soon as real posts were
+    ticked, and a GPS setting leaked into live prefs. Swap in a QSettings that
+    sends those named settings to a throwaway .ini instead."""
+    from PySide6.QtCore import QSettings
+    folder = str(tmp_path_factory.mktemp("qsettings"))
+
+    class _ThrowawaySettings(QSettings):
+        def __init__(self, *args, **kwargs):
+            if len(args) == 2 and all(isinstance(a, str) for a in args):
+                super().__init__(os.path.join(folder, f"{args[0]}-{args[1]}.ini"),
+                                 QSettings.IniFormat)
+            else:
+                super().__init__(*args, **kwargs)
+
+    patch = pytest.MonkeyPatch()
+    patch.setattr(photoscribe, "QSettings", _ThrowawaySettings)
+    yield
+    patch.undo()
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """A QApplication for tests that instantiate QThread workers."""
@@ -521,7 +548,7 @@ class TestWriteEmbedded:
                          capture_output=True, text=True)
         meta = PhotoMetadata(title="AI Title", caption="C", keywords=[])
         MetadataWriter.write_metadata(str(img), meta, backup=False,
-                                      skip_existing=True)
+                                      title_mode="keep", caption_mode="keep")
         title, _, _ = MetadataWriter.read_existing_metadata(str(img))
         assert title == "Original Title"
 
@@ -593,7 +620,7 @@ class TestBatchWriteWorker:
         f = self._seed(tmp_path / "s.jpg", ["-IPTC:ObjectName=Keep Me"])
         MetadataWriteWorker(
             [(str(f), PhotoMetadata(title="AI", caption="C", keywords=["k"]))],
-            backup=False, append_keywords=True, skip_existing=True).run()
+            backup=False, append_keywords=True, title_mode="keep", caption_mode="keep").run()
         title, _, _ = MetadataWriter.read_existing_metadata(str(f))
         assert title == "Keep Me"
 
@@ -826,7 +853,7 @@ class TestPerPhotoLocation:
         monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
         monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
         monkeypatch.setattr(photoscribe, "resolve_photo_location",
-                            lambda fp: "Gerroa, New South Wales, Australia")
+                            lambda fp, coords=None: "Gerroa, New South Wales, Australia")
         w = make_worker(describe_people=False, gps_lookup=True)
         photo = PhotoItem(filepath="x.cr2", filename="x.cr2")
         prompt = w._build_prompt(photo)
@@ -838,7 +865,7 @@ class TestPerPhotoLocation:
         monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
         called = []
         monkeypatch.setattr(photoscribe, "resolve_photo_location",
-                            lambda fp: called.append(fp) or "Gerroa")
+                            lambda fp, coords=None: called.append(fp) or "Gerroa")
         w = make_worker(describe_people=False, gps_lookup=False)
         prompt = w._build_prompt(PhotoItem(filepath="x.cr2", filename="x.cr2"))
         assert "Gerroa" not in prompt
@@ -848,7 +875,7 @@ class TestPerPhotoLocation:
         monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
         monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
         monkeypatch.setattr(photoscribe, "resolve_photo_location",
-                            lambda fp: "Gerroa")
+                            lambda fp, coords=None: "Gerroa")
         w = make_worker(describe_people=False, gps_lookup=True,
                         context="Location: Berry, NSW", has_manual_location=True)
         prompt = w._build_prompt(PhotoItem(filepath="x.cr2", filename="x.cr2"))
@@ -860,7 +887,7 @@ class TestPerPhotoLocation:
         monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
         places = {"a.cr2": "Gerroa, Australia", "b.cr2": "Comillas, Spain"}
         monkeypatch.setattr(photoscribe, "resolve_photo_location",
-                            lambda fp: places[fp])
+                            lambda fp, coords=None: places[fp])
         w = make_worker(describe_people=False, gps_lookup=True)
         pa = w._build_prompt(PhotoItem(filepath="a.cr2", filename="a.cr2"))
         pb = w._build_prompt(PhotoItem(filepath="b.cr2", filename="b.cr2"))
@@ -1063,3 +1090,1021 @@ class TestLoadTimeAutofill:
         w.gps_lookup_check.blockSignals(False)
         w._load_settings()
         assert w.gps_lookup_check.isChecked() is True
+
+
+# ── Output styles and social posts (v1.7.0) ───────────────────────
+
+class TestOutputPrompt:
+    """File caption styles change what's written INTO the photo; posts are
+    extra ready-to-paste text that must never reach the file."""
+
+    def _prompt(self, monkeypatch, **kw):
+        monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+        w = make_worker(describe_people=False, **kw)
+        return w, w._build_prompt(PhotoItem(filepath="x.jpg", filename="x.jpg"))
+
+    def test_catalogue_adds_nothing(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch, file_style="catalogue")
+        assert "stock photography" not in prompt
+        assert "Flickr" not in prompt
+        assert '"posts"' not in prompt
+
+    def test_stock_style(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch, file_style="stock")
+        assert "stock photography" in prompt
+        assert "25 to 45 keywords" in prompt
+
+    def test_flickr_style(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch, file_style="flickr")
+        assert "Flickr" in prompt
+
+    def test_unknown_style_falls_back_to_catalogue(self, monkeypatch):
+        w, _ = self._prompt(monkeypatch, file_style="myspace")
+        assert w.file_style == "catalogue"
+
+    def test_posts_requested_in_prompt(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch,
+                                 post_targets=["instagram", "alt_text"])
+        assert '"instagram":' in prompt and '"alt_text":' in prompt
+        assert '"facebook"' not in prompt
+        # The format example carries the posts object too.
+        assert '"posts": {"instagram": "...", "alt_text": "..."}' in prompt
+        assert "never put hashtags or emoji in the title" in prompt
+
+    def test_post_order_is_canonical_and_unknowns_dropped(self, monkeypatch):
+        w, _ = self._prompt(monkeypatch,
+                            post_targets=["alt_text", "tiktok", "instagram"])
+        assert w.post_targets == ["instagram", "alt_text"]
+
+    def test_first_person_voice(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch, post_targets=["instagram"],
+                                 first_person=True)
+        assert "in the first person" in prompt
+
+    def test_neutral_voice_by_default(self, monkeypatch):
+        _, prompt = self._prompt(monkeypatch, post_targets=["instagram"])
+        assert "neutral voice" in prompt
+        assert "in the first person" not in prompt
+
+    def test_schema_unchanged_without_posts(self):
+        w = make_worker()
+        assert w._schema() is OllamaWorker._JSON_SCHEMA
+
+    def test_schema_requires_each_post(self):
+        w = make_worker(post_targets=["mastodon", "instagram"])
+        sch = w._schema()["schema"]
+        assert sch["required"] == ["title", "caption", "keywords", "posts"]
+        assert sch["properties"]["posts"]["required"] == ["instagram", "mastodon"]
+        # The shared base schema must not have been mutated.
+        assert "posts" not in OllamaWorker._JSON_SCHEMA["schema"]["properties"]
+
+    def test_openai_request_carries_posts_schema(self, monkeypatch):
+        seen = []
+        monkeypatch.setattr(photoscribe.requests, "post",
+                            lambda url, json=None, timeout=None: (seen.append(json), _Resp())[1])
+        make_worker(backend="openai", post_targets=["facebook"])._call_openai("img", "p")
+        props = seen[0]["response_format"]["json_schema"]["schema"]["properties"]
+        assert "facebook" in props["posts"]["properties"]
+
+
+class TestPostsInResults:
+    def _run(self, monkeypatch, reply, **kw):
+        monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+        photo = PhotoItem(filepath="x.jpg", filename="x.jpg")
+        w = make_worker(photos=[photo], backend="openai", **kw)
+        monkeypatch.setattr(w, "_encode_image", lambda fp: "img")
+        monkeypatch.setattr(w, "_call_openai", lambda img, prompt: reply)
+        results, logs = [], []
+        w.result.connect(lambda i, r: results.append(r))
+        w.log_message.connect(logs.append)
+        w.run()
+        return results[0], logs
+
+    def test_posts_reach_the_result(self, qapp, monkeypatch):
+        reply = json.dumps({"title": "T", "caption": "C", "keywords": ["a"],
+                            "posts": {"instagram": " Golden hour #Gerroa ",
+                                      "alt_text": "A beach at sunset"}})
+        meta, _ = self._run(monkeypatch, reply,
+                            post_targets=["instagram", "alt_text"])
+        assert meta.posts == {"instagram": "Golden hour #Gerroa",
+                              "alt_text": "A beach at sunset"}
+
+    def test_unrequested_posts_are_ignored(self, qapp, monkeypatch):
+        reply = json.dumps({"title": "T", "caption": "C", "keywords": ["a"],
+                            "posts": {"instagram": "x", "facebook": "y"}})
+        meta, _ = self._run(monkeypatch, reply, post_targets=["instagram"])
+        assert meta.posts == {"instagram": "x"}
+
+    def test_missing_post_is_logged(self, qapp, monkeypatch):
+        reply = json.dumps({"title": "T", "caption": "C", "keywords": ["a"],
+                            "posts": {"instagram": "x"}})
+        meta, logs = self._run(monkeypatch, reply,
+                               post_targets=["instagram", "mastodon"])
+        assert "mastodon" not in meta.posts
+        assert any("No post returned for: Mastodon" in m for m in logs)
+
+
+@needs_exiftool
+class TestPostsNeverWrittenToFile:
+    def test_post_text_absent_from_every_tag(self, tmp_path):
+        img = make_jpeg(tmp_path / "p.jpg")
+        meta = PhotoMetadata(title="T", caption="C", keywords=["k"],
+                             posts={"instagram": "ZZPOSTMARKER #nope"})
+        MetadataWriter.write_metadata(str(img), meta, backup=False)
+        MetadataWriter.write_metadata_batch([(str(img), meta)], backup=False)
+        exiftool = MetadataWriter.find_exiftool()
+        r = photoscribe._run([exiftool, "-a", "-G1", "-j", str(img)],
+                             capture_output=True, text=True)
+        assert "ZZPOSTMARKER" not in r.stdout
+
+
+class TestOutputsUI:
+    def _window(self, monkeypatch, tmp_path):
+        from PySide6.QtCore import QSettings
+        w = photoscribe.PhotoScribe()
+        w.settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.IniFormat)
+        return w
+
+    def _done_photo(self, path, posts):
+        p = PhotoItem(filepath=str(path), filename=path.name)
+        p.status = "done"
+        p.metadata = PhotoMetadata(title="T", caption="C", keywords=["k"],
+                                   posts=dict(posts))
+        return p
+
+    def test_settings_persist(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        w.file_style_combo.setCurrentIndex(w.file_style_combo.findData("stock"))
+        w.post_checks["instagram"].setChecked(True)
+        w.post_checks["alt_text"].setChecked(True)
+        w.first_person_check.setChecked(True)
+        w._save_settings()
+        for cb in w.post_checks.values():
+            cb.setChecked(False)
+        w.file_style_combo.setCurrentIndex(0)
+        w.first_person_check.setChecked(False)
+        w._load_settings()
+        assert w.file_style_combo.currentData() == "stock"
+        assert w._selected_post_targets() == ["instagram", "alt_text"]
+        assert w.first_person_check.isChecked()
+
+    def test_first_person_disabled_without_posts(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        for cb in w.post_checks.values():
+            cb.setChecked(False)
+        assert not w.first_person_check.isEnabled()
+        w.post_checks["facebook"].setChecked(True)
+        assert w.first_person_check.isEnabled()
+
+    def test_only_boxes_with_posts_are_shown(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        photo = self._done_photo(tmp_path / "a.jpg", {"instagram": "Hello #x"})
+        monkeypatch.setattr(w, "_load_preview", lambda fp: None)
+        w._load_detail(photo)
+        assert not w.post_boxes["instagram"][0].isHidden()
+        assert w.post_boxes["facebook"][0].isHidden()
+        assert not w.posts_header.isHidden()
+        assert w.post_boxes["instagram"][1].toPlainText() == "Hello #x"
+
+    def test_char_count_turns_red_over_limit(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        edit, count = w.post_boxes["threads_bluesky"][1], w.post_boxes["threads_bluesky"][2]
+        edit.setPlainText("x" * 301)
+        assert count.text() == "301 / 300"
+        assert "#e2796a" in count.styleSheet()
+
+    def test_copy_button_copies(self, qapp, monkeypatch, tmp_path):
+        from PySide6.QtWidgets import QApplication
+        w = self._window(monkeypatch, tmp_path)
+        _, edit, _, btn = w.post_boxes["mastodon"]
+        edit.setPlainText("Surf at dusk #GoldenHour")
+        btn.click()
+        assert QApplication.clipboard().text() == "Surf at dusk #GoldenHour"
+
+    def test_post_edits_sync_back(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        photo = self._done_photo(tmp_path / "a.jpg", {"instagram": "old"})
+        w.photos = [photo]
+        monkeypatch.setattr(w, "_load_preview", lambda fp: None)
+        w._current_result_index = 0
+        w._load_detail(photo)
+        # The Results tab isn't on screen here, which is the case that used
+        # to drop edits when the check was isVisible().
+        w.post_boxes["instagram"][1].setPlainText("edited")
+        assert photo.metadata.posts["instagram"] == "edited"
+
+    def test_progress_round_trip_keeps_posts(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        img = tmp_path / "a.jpg"
+        w.photos = [self._done_photo(img, {"alt_text": "A bench"})]
+        w._save_progress()
+        w.photos = [PhotoItem(filepath=str(img), filename="a.jpg")]
+        assert w._load_progress([str(img)]) == 1
+        assert w.photos[0].metadata.posts == {"alt_text": "A bench"}
+
+    def test_csv_round_trip_keeps_posts(self, qapp, monkeypatch, tmp_path):
+        w = self._window(monkeypatch, tmp_path)
+        img = tmp_path / "a.jpg"
+        w.photos = [self._done_photo(img, {"instagram": "Hi #x", "alt_text": "A"})]
+        csv_path = str(tmp_path / "out.csv")
+        monkeypatch.setattr(photoscribe.QFileDialog, "getSaveFileName",
+                            lambda *a, **k: (csv_path, ""))
+        monkeypatch.setattr(photoscribe.QFileDialog, "getOpenFileName",
+                            lambda *a, **k: (csv_path, ""))
+        monkeypatch.setattr(photoscribe.QMessageBox, "information",
+                            lambda *a, **k: None)
+        w._export_csv()
+        header = open(csv_path, encoding="utf-8").readline()
+        assert "Post: Instagram" in header and "Post: Alt text" in header
+        assert "Post: Facebook" not in header
+        w.photos = [PhotoItem(filepath=str(img), filename="a.jpg")]
+        w._import_csv()
+        assert w.photos[0].metadata.posts == {"instagram": "Hi #x", "alt_text": "A"}
+
+
+# ── Posts on demand, slow-model warning, recommender (v1.7.0) ─────
+
+class TestPostsOnDemand:
+    """Results → Write posts writes posts for one finished photo, leaving
+    its title, caption and keywords alone."""
+
+    def _done(self, path="x.jpg"):
+        p = PhotoItem(filepath=path, filename=path)
+        p.status = "done"
+        p.metadata = PhotoMetadata(title="Bench at Gerringong", caption="A bench.",
+                                   keywords=["bench"], posts={"facebook": "keep me"})
+        return p
+
+    def test_posts_only_prompt_skips_metadata_request(self, monkeypatch):
+        monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+        w = make_worker(describe_people=False, post_targets=["instagram"],
+                        posts_only=True, file_style="stock",
+                        keywords_list=["seascape"])
+        prompt = w._build_prompt(self._done())
+        assert 'Title: "Bench at Gerringong"' in prompt       # keeps it consistent
+        assert "Describe the photo." not in prompt             # user prompt skipped
+        assert "stock photography" not in prompt               # file style skipped
+        assert "seascape" not in prompt                        # vocab is for keywords
+        assert '{"posts": {"instagram": "..."}}' in prompt
+
+    def test_posts_only_schema_is_just_posts(self):
+        w = make_worker(post_targets=["alt_text"], posts_only=True)
+        sch = w._schema()["schema"]
+        assert sch["required"] == ["posts"]
+        assert set(sch["properties"]) == {"posts"}
+
+    def test_posts_only_needs_a_target(self):
+        assert make_worker(post_targets=[], posts_only=True).posts_only is False
+
+    def test_run_processes_a_done_photo_and_returns_only_posts(self, qapp, monkeypatch):
+        monkeypatch.setattr(MetadataWriter, "read_persons", lambda f: [])
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+        photo = self._done()
+        w = make_worker(photos=[photo], backend="openai",
+                        post_targets=["instagram"], posts_only=True)
+        monkeypatch.setattr(w, "_encode_image", lambda fp: "img")
+        monkeypatch.setattr(w, "_call_openai", lambda img, prompt:
+                            json.dumps({"posts": {"instagram": "Hi #x"}}))
+        out = []
+        w.result.connect(lambda i, r: out.append(r))
+        w.run()
+        assert len(out) == 1 and out[0].posts == {"instagram": "Hi #x"}
+        assert out[0].title == ""            # nothing but posts comes back
+
+    def test_ui_merges_posts_and_keeps_metadata(self, qapp, monkeypatch, tmp_path):
+        from PySide6.QtCore import QSettings
+        w = photoscribe.PhotoScribe()
+        w.settings = QSettings(str(tmp_path / "p.ini"), QSettings.IniFormat)
+        photo = self._done(str(tmp_path / "a.jpg"))
+        w.photos = [photo]
+        w._current_result_index = 0
+        monkeypatch.setattr(w, "_load_preview", lambda fp: None)
+        w._posts_photo = photo
+        w._on_posts_result(0, PhotoMetadata(posts={"instagram": "new"}))
+        assert photo.metadata.posts == {"facebook": "keep me", "instagram": "new"}
+        assert photo.metadata.title == "Bench at Gerringong"
+        assert photo.metadata.keywords == ["bench"]
+
+    def test_write_posts_button_state(self, qapp, monkeypatch, tmp_path):
+        from PySide6.QtCore import QSettings
+        w = photoscribe.PhotoScribe()
+        w.settings = QSettings(str(tmp_path / "p.ini"), QSettings.IniFormat)
+        for cb in w.post_checks.values():
+            cb.setChecked(False)
+        w.photos = [self._done(str(tmp_path / "a.jpg"))]
+        w._current_result_index = 0
+        monkeypatch.setattr(w, "_load_preview", lambda fp: None)
+        w._load_detail(w.photos[0])
+        assert not w.write_posts_btn.isEnabled()          # nothing ticked
+        w.post_checks["instagram"].setChecked(True)
+        assert w.write_posts_btn.isEnabled()
+        assert w.write_posts_btn.text() == "Rewrite posts"  # already has one
+
+    def test_batch_skips_posts_unless_asked(self, qapp, monkeypatch, tmp_path):
+        from PySide6.QtCore import QSettings
+        monkeypatch.setattr(photoscribe.OllamaWorker, "start", lambda self: None)
+        w = photoscribe.PhotoScribe()
+        w.settings = QSettings(str(tmp_path / "p.ini"), QSettings.IniFormat)
+        w.model_combo.addItem("m")
+        w.photos = [PhotoItem(filepath="a.jpg", filename="a.jpg")]
+        w.post_checks["instagram"].setChecked(True)
+        w.batch_posts_check.setChecked(False)
+        w._start_processing()
+        assert w.worker.post_targets == []
+        w.batch_posts_check.setChecked(True)
+        w._start_processing()
+        assert w.worker.post_targets == ["instagram"]
+
+
+class TestSlowModelWarning:
+    def _worker(self, monkeypatch):
+        monkeypatch.setattr(OllamaWorker, "_slow_warned", False)
+        w = make_worker(model="big-model")
+        logs = []
+        w.log_message.connect(logs.append)
+        return w, logs
+
+    def test_warns_when_slow(self, monkeypatch):
+        w, logs = self._worker(monkeypatch)
+        w._last_rate = (110, 20.0)          # 5.5 tok/s, measured on a 26B-A4B
+        w._check_speed()
+        assert any("Slow generation: 5.5 tokens a second" in m for m in logs)
+        assert any("big-model" in m for m in logs)
+
+    def test_quiet_when_healthy(self, monkeypatch):
+        w, logs = self._worker(monkeypatch)
+        w._last_rate = (132, 9.4)           # 14 tok/s, a model that fits
+        w._check_speed()
+        assert logs == []
+
+    def test_short_answers_are_not_judged(self, monkeypatch):
+        w, logs = self._worker(monkeypatch)
+        w._last_rate = (30, 10.0)           # alt text only: start-up dominates
+        w._check_speed()
+        assert logs == []
+
+    def test_warns_once_per_session(self, monkeypatch):
+        w, logs = self._worker(monkeypatch)
+        w._last_rate = (110, 20.0)
+        w._check_speed()
+        w._check_speed()
+        make_worker()._check_speed()
+        assert len(logs) == 1
+
+    def test_openai_call_records_rate(self, monkeypatch):
+        payload = {"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}],
+                   "usage": {"completion_tokens": 120}}
+        monkeypatch.setattr(photoscribe.requests, "post",
+                            lambda url, json=None, timeout=None: _Resp(payload=payload))
+        w = make_worker(backend="openai")
+        w._call_openai("img", "p")
+        assert w._last_rate[0] == 120 and w._last_rate[1] >= 0
+
+    def test_ollama_call_uses_reported_timing(self, monkeypatch):
+        payload = {"message": {"content": "{}"}, "eval_count": 100,
+                   "eval_duration": 5_000_000_000}
+        monkeypatch.setattr(photoscribe.requests, "post",
+                            lambda url, json=None, timeout=None: _Resp(payload=payload))
+        w = make_worker(backend="ollama")
+        w._call_ollama("img", "p")
+        assert w._last_rate == (100, 5.0)
+
+
+class TestModelRecommendation:
+    def _rec(self, qapp, **info):
+        w = photoscribe.PhotoScribe()
+        return w._get_model_recommendation(info)
+
+    def test_32gb_mac_gets_12b_not_a_big_model(self, qapp):
+        # The case measured: 27B and 26B-A4B both paged to disk on 32GB.
+        r = self._rec(qapp, ram_mb=32768, vram_mb=22937, platform="apple_silicon")
+        assert r["model"] == "gemma4:12b-it-qat"
+
+    def test_big_mac_gets_moe(self, qapp):
+        r = self._rec(qapp, ram_mb=64 * 1024, vram_mb=45000, platform="apple_silicon")
+        assert r["model"] == "gemma4:26b-a4b-it-qat"
+
+    def test_12gb_card_gets_12b(self, qapp):
+        # Previously sent to the 4B; the 12B is 7.2GB and fits.
+        r = self._rec(qapp, ram_mb=96 * 1024, vram_mb=12 * 1024, platform="nvidia")
+        assert r["model"] == "gemma4:12b-it-qat"
+
+    def test_6gb_card_gets_e2b(self, qapp):
+        r = self._rec(qapp, ram_mb=16 * 1024, vram_mb=6 * 1024, platform="nvidia")
+        assert r["model"] == "gemma4:e2b-it-qat"
+
+    def test_no_gemma3_left(self, qapp):
+        for ram in (8, 16, 24, 32, 48, 64):
+            r = self._rec(qapp, ram_mb=ram * 1024, vram_mb=0, platform="apple_silicon")
+            assert "gemma3" not in r["model"] and r["pull"].startswith("ollama pull gemma4:")
+
+
+# ── Write stalls and the crash on quit (v1.8.2) ───────────────────
+
+LONG_KW = ("a very long descriptive keyword phrase that a model might "
+           "produce for a photo of the coast")
+
+
+@needs_exiftool
+class TestWriteDoesNotStall:
+    """Reported from Windows with a crash dump: writing ~140 files 'crashed'.
+    ExifTool's warnings went to a stderr pipe nobody read; once it filled
+    (4KB on Windows) ExifTool blocked, the write stalled for good, and closing
+    the window then tore the app down around the stuck thread."""
+
+    def test_stderr_is_merged_into_the_pipe_we_read(self, monkeypatch, tmp_path):
+        seen = {}
+        real = photoscribe._popen
+
+        def spy(*a, **k):
+            seen.update(k)
+            return real(*a, **k)
+        monkeypatch.setattr(photoscribe, "_popen", spy)
+        img = make_jpeg(tmp_path / "a.jpg")
+        MetadataWriteWorker([(str(img), PhotoMetadata(title="T", caption="C",
+                                                      keywords=["k"]))],
+                            backup=False).run()
+        import subprocess
+        assert seen["stderr"] == subprocess.STDOUT
+
+    def test_many_warning_files_all_get_written(self, tmp_path):
+        # Each file draws a warning (keyword over IPTC's 64 characters). 400
+        # of them is ~90KB of warnings, past macOS's 64KB pipe as well as
+        # Windows' 4KB: on the old code this stalled at about file 275.
+        import threading
+        files = [make_jpeg(tmp_path / f"i{i:03}.jpg") for i in range(400)]
+        items = [(str(f), PhotoMetadata(title="T", caption="C",
+                                        keywords=[LONG_KW, "beach"])) for f in files]
+        w = MetadataWriteWorker(items, backup=False)
+        t = threading.Thread(target=w.run, daemon=True)
+        t.start()
+        t.join(90)
+        stalled = t.is_alive()
+        if stalled:
+            w.cancel()
+        assert not stalled, "write stalled part-way through the batch"
+        assert all(b"beach" in f.read_bytes() for f in files)
+
+    def test_warnings_are_reported_not_lost(self, qapp, tmp_path):
+        img = make_jpeg(tmp_path / "a.jpg")
+        w = MetadataWriteWorker([(str(img), PhotoMetadata(
+            title="T", caption="C", keywords=[LONG_KW]))], backup=False)
+        got = []
+        w.file_done.connect(lambda n, ok, msg: got.append((ok, msg)),
+                            photoscribe.Qt.DirectConnection)
+        w.run()
+        assert got and got[0][0] is True
+        assert "exceeds length limit" in got[0][1]
+        assert str(tmp_path) not in got[0][1]        # path trimmed off
+
+    def test_exiftool_dying_is_an_error_not_a_success(self, qapp, monkeypatch, tmp_path):
+        # End of output without {ready} used to count as "written".
+        class Dead:
+            class _In:
+                def write(self, s): pass
+                def flush(self): pass
+            class _Out:
+                def readline(self): return ""
+            stdin, stdout = _In(), _Out()
+            def poll(self): return 1
+            def wait(self, timeout=None): return 1
+            def kill(self): pass
+        monkeypatch.setattr(photoscribe, "_popen", lambda *a, **k: Dead())
+        files = [make_jpeg(tmp_path / f"d{i}.jpg") for i in range(3)]
+        w = MetadataWriteWorker([(str(f), PhotoMetadata(title="T", caption="C",
+                                                        keywords=["k"])) for f in files],
+                                backup=False)
+        got, fin = [], []
+        w.file_done.connect(lambda n, ok, msg: got.append(ok), photoscribe.Qt.DirectConnection)
+        w.finished_writing.connect(lambda ok, bad: fin.append((ok, bad)),
+                                   photoscribe.Qt.DirectConnection)
+        w.run()
+        assert got == [False, False, False]
+        assert fin == [(0, 3)]
+
+    def test_cancel_stops_the_batch_and_leaves_no_process(self, qapp, tmp_path):
+        files = [make_jpeg(tmp_path / f"c{i:03}.jpg") for i in range(200)]
+        w = MetadataWriteWorker([(str(f), PhotoMetadata(title="T", caption="C",
+                                                        keywords=["k"])) for f in files],
+                                backup=False)
+        fin = []
+        w.file_done.connect(lambda n, ok, msg: w.cancel() if len(fin) == 0 and n == "c005.jpg" else None,
+                            photoscribe.Qt.DirectConnection)
+        w.finished_writing.connect(lambda ok, bad: fin.append((ok, bad)),
+                                   photoscribe.Qt.DirectConnection)
+        w.run()
+        ok, bad = fin[0]
+        assert ok + bad == 200 and 0 < ok < 200      # stopped early, all accounted for
+        assert w._proc.poll() is not None            # ExifTool is gone
+
+    def test_static_batch_helper_does_not_pipe_unread_output(self, monkeypatch, tmp_path):
+        import subprocess
+        seen = {}
+        real = photoscribe._popen
+
+        def spy(*a, **k):
+            seen.update(k)
+            return real(*a, **k)
+        monkeypatch.setattr(photoscribe, "_popen", spy)
+        img = make_jpeg(tmp_path / "a.jpg")
+        MetadataWriter.write_metadata_batch(
+            [(str(img), PhotoMetadata(title="T", caption="C", keywords=["k"]))],
+            backup=False)
+        assert seen["stdout"] == subprocess.DEVNULL
+        assert seen["stderr"] == subprocess.DEVNULL
+
+
+class TestQuitWithThreadsRunning:
+    """Qt aborts the process if a QThread is destroyed while running, which
+    is what the crash dump showed. Closing the window must stop or outwait
+    every worker, not only the generation one."""
+
+    class _FakeThread:
+        def __init__(self, stops=True):
+            self.running, self.stops, self.cancelled = True, stops, False
+        def isRunning(self): return self.running
+        def cancel(self): self.cancelled = True
+        def wait(self, ms=None):
+            if self.stops:
+                self.running = False
+            return not self.running
+
+    def _close(self, w):
+        from PySide6.QtGui import QCloseEvent
+        e = QCloseEvent()
+        w.closeEvent(e)
+        return e
+
+    def test_write_in_progress_asks_first_and_no_keeps_the_app_open(self, qapp, monkeypatch):
+        w = photoscribe.PhotoScribe()
+        w._write_worker = self._FakeThread()
+        monkeypatch.setattr(photoscribe.QMessageBox, "question",
+                            lambda *a, **k: photoscribe.QMessageBox.No)
+        e = self._close(w)
+        assert not e.isAccepted()
+        assert w._write_worker.cancelled is False
+
+    def test_quit_anyway_cancels_and_waits_for_the_writer(self, qapp, monkeypatch):
+        w = photoscribe.PhotoScribe()
+        t = w._write_worker = self._FakeThread()
+        monkeypatch.setattr(photoscribe.QMessageBox, "question",
+                            lambda *a, **k: photoscribe.QMessageBox.Yes)
+        exits = []
+        monkeypatch.setattr(w, "_hard_exit", lambda: exits.append(1))
+        e = self._close(w)
+        assert e.isAccepted() and t.cancelled and not t.running
+        assert exits == []                           # stopped cleanly
+
+    def test_every_worker_is_stopped_not_just_generation(self, qapp, monkeypatch):
+        w = photoscribe.PhotoScribe()
+        threads = {n: self._FakeThread() for n in
+                   ("worker", "_posts_worker", "_file_loader", "_pull_thread")}
+        for n, t in threads.items():
+            setattr(w, n, t)
+        monkeypatch.setattr(w, "_hard_exit", lambda: None)
+        self._close(w)
+        assert all(not t.running for t in threads.values())
+
+    def test_a_thread_that_will_not_stop_never_reaches_qt_teardown(self, qapp, monkeypatch):
+        w = photoscribe.PhotoScribe()
+        w.worker = self._FakeThread(stops=False)     # e.g. a hung model request
+        exits = []
+        monkeypatch.setattr(w, "_hard_exit", lambda: exits.append(1))
+        self._close(w)
+        assert exits == [1]
+
+
+# ── Title/caption modes, caption detection, one write path (v1.8.3) ──
+
+def _seed_jpeg(path, *args):
+    make_jpeg(path)
+    if args:
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          *args, str(path)], capture_output=True, text=True)
+    return path
+
+
+def _tags(path, *tags):
+    import json
+    r = photoscribe._run(
+        [MetadataWriter.find_exiftool(), "-j", "-G", *tags, str(path)],
+        capture_output=True, encoding="utf-8")
+    return json.loads(r.stdout, parse_int=str, parse_float=str)[0]
+
+
+def _app_write(path, meta, **kw):
+    """Write the way the window does."""
+    failures, notes = [], []
+    kw.setdefault("backup", False)
+    w = MetadataWriteWorker([(str(path), meta)], **kw)
+    w.file_done.connect(
+        lambda n, ok, msg: (notes if ok else failures).append(msg))
+    w.run()
+    assert not failures, failures
+    return [n for n in notes if n]
+
+
+@needs_exiftool
+class TestCaptionDetection:
+    """Cem: a title-only file with Skip ticked never got its caption, because
+    camera text in EXIF ImageDescription counted as one."""
+
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    @pytest.mark.parametrize("junk", [
+        "OLYMPUS DIGITAL CAMERA", "SONY DSC", "Exif_JPEG_PICTURE",
+        "DCIM\\100MEDIA\\DJI_0223.JPG", " " * 31, "ID-0042"])
+    def test_camera_text_is_not_a_caption(self, tmp_path, junk):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID-0042",
+                       f"-EXIF:ImageDescription={junk}")
+        _app_write(f, PhotoMetadata(title="AI", caption="AI caption"),
+                   title_mode="keep", caption_mode="keep")
+        t, c, _ = MetadataWriter.read_existing_metadata(str(f))
+        assert (t, c) == ("ID-0042", "AI caption")
+
+    @pytest.mark.parametrize("real", [
+        "Sony DSC test shots", "My Olympus digital camera", "Default settings"])
+    def test_real_captions_survive(self, tmp_path, real):
+        f = _seed_jpeg(tmp_path / "a.jpg", f"-EXIF:ImageDescription={real}")
+        _app_write(f, PhotoMetadata(title="AI", caption="AI caption"),
+                   caption_mode="keep")
+        assert MetadataWriter.read_existing_metadata(str(f))[1] == real
+
+    def test_numeric_id_is_read_exactly(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=2024.10")
+        assert MetadataWriter.read_existing_metadata(str(f))[0] == "2024.10"
+
+
+@needs_exiftool
+class TestTextModes:
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    def _read(self, f):
+        return MetadataWriter.read_existing_metadata(str(f))[:2]
+
+    def test_modes_are_independent(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old")
+        _app_write(f, PhotoMetadata(title="T", caption="C"),
+                   title_mode="keep", caption_mode="replace")
+        assert self._read(f) == ("ID", "C")
+
+    def test_add(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old.")
+        _app_write(f, PhotoMetadata(title="Dunes", caption="New."),
+                   title_mode="add", caption_mode="add")
+        assert self._read(f) == ("ID – Dunes", "Old. New.")
+
+    def test_add_to_nothing(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg")
+        meta = PhotoMetadata(title="Dunes", caption="New.")
+        for _ in range(2):
+            _app_write(f, meta, title_mode="add", caption_mode="add")
+        assert self._read(f) == ("Dunes", "New.")
+
+    def test_writing_twice_after_an_edit_does_not_pile_up(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID")
+        meta = PhotoMetadata(title="Dunes", caption="C")
+        _app_write(f, meta, title_mode="add")
+        meta.title = "Dunes at dawn"
+        _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == "ID – Dunes at dawn"
+
+    def test_edit_made_elsewhere_between_writes_is_kept(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID")
+        meta = PhotoMetadata(title="Dunes", caption="C")
+        _app_write(f, meta, title_mode="add")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=Mine", "-IPTC:ObjectName=Mine", str(f)],
+                         capture_output=True)
+        _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == "Mine – Dunes"
+
+    def test_long_title_survives_the_iptc_limit(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID-0042")
+        long = "Dune grass catching the first light at Seven Mile Beach, Gerroa"
+        meta = PhotoMetadata(title=long, caption="C")
+        for _ in range(2):
+            _app_write(f, meta, title_mode="add")
+        assert self._read(f)[0] == f"ID-0042 – {long}"
+
+    def test_unreadable_file_is_an_error_not_an_overwrite(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(photoscribe, "_run",
+                            lambda *a, **k: FakeResult(returncode=1))
+        with pytest.raises(RuntimeError):
+            MetadataWriter._embedded_args(
+                "x.jpg", PhotoMetadata(title="T"), title_mode="add")
+
+    @pytest.mark.parametrize("mode,title", [("keep", "ID"), ("add", "ID – T")])
+    def test_raw_sidecar_uses_title_inside_the_raw(self, tmp_path, mode, title):
+        tif = tmp_path / "a.tif"
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(tmp_path / "a.dng")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=ID", str(raw)], capture_output=True)
+        assert MetadataWriter.read_existing_metadata(str(raw))[0] == "ID"
+        for _ in range(2):
+            _app_write(raw, PhotoMetadata(title="T", caption="C")
+                       if mode == "keep" else self._meta(), title_mode=mode,
+                       use_sidecar=True, adobe_naming=True)
+        assert self._read(tmp_path / "a.xmp") == (title, "C")
+
+    def _meta(self):
+        if not hasattr(self, "_m"):
+            self._m = PhotoMetadata(title="T", caption="C")
+        return self._m
+
+    @pytest.mark.parametrize("append,kws", [(False, ["new"]), (True, ["old", "new"])])
+    def test_new_sidecar_is_not_overridden_by_the_raw(self, tmp_path, append, kws):
+        tif = tmp_path / "a.tif"
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(tmp_path / "a.dng")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-overwrite_original",
+                          "-XMP:Title=ID", "-XMP:Description=Old",
+                          "-XMP:Subject=old", str(raw)], capture_output=True)
+        # One write only: a second one used to hide the problem
+        _app_write(raw, PhotoMetadata(title="T", caption="C", keywords=["new"]),
+                   title_mode="add", append_keywords=append,
+                   use_sidecar=True, adobe_naming=True)
+        t, c, k = MetadataWriter.read_existing_metadata(str(tmp_path / "a.xmp"))
+        assert (t, c, k) == ("ID – T", "C", kws)
+
+    def test_generation_marks_kept_and_base(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=ID", "-XMP:Description=Old")
+        photo = photoscribe.PhotoItem(str(f), "a.jpg")
+        meta = PhotoMetadata(title="T", caption="C")
+        make_worker(title_mode="add", caption_mode="keep")._apply_existing_text(
+            photo, meta)
+        assert (meta.title, meta.title_base) == ("T", "ID")
+        assert meta.caption == "Old" and meta.caption_kept
+        # Write, regenerate, write: still one ID and one title
+        _app_write(f, meta, title_mode="add", caption_mode="keep")
+        photo.metadata = meta
+        again = PhotoMetadata(title="T2", caption="C2")
+        make_worker(title_mode="add")._apply_existing_text(photo, again)
+        _app_write(f, again, title_mode="add")
+        assert self._read(f)[0] == "ID – T2"
+
+
+@needs_exiftool
+class TestAppWritePath:
+    """The darktable and accent fixes were only in functions the window
+    doesn't call. These go through the one it does."""
+
+    @pytest.fixture(autouse=True)
+    def _use_qapp(self, qapp):
+        pass
+
+    def test_darktable_keywords(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP-lr:HierarchicalSubject=stale")
+        _app_write(f, PhotoMetadata(title="T", caption="C", keywords=["a", "b"]))
+        _app_write(f, PhotoMetadata(title="T", caption="C", keywords=["b", "c"]),
+                   append_keywords=True)
+        t = _tags(f, "-HierarchicalSubject", "-Subject", "-Keywords")
+        assert t["XMP:HierarchicalSubject"] == ["a", "b", "c"]
+        assert t["XMP:Subject"] == t["IPTC:Keywords"] == ["a", "b", "c"]
+
+    def test_utf8_iptc_and_no_warning(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg")
+        notes = _app_write(f, PhotoMetadata(title="Château", caption="Niño 東京",
+                                            keywords=["Nîmes"]))
+        t = _tags(f, "-IPTC:all")
+        assert t["IPTC:CodedCharacterSet"] == "UTF8"
+        assert t["IPTC:Caption-Abstract"] == "Niño 東京"
+        assert notes == []
+
+    @pytest.mark.parametrize("append,kws", [
+        (False, ["Nîmes", "x"]), (True, ["Niño", "b", "Nîmes", "x"])])
+    def test_existing_latin1_iptc_is_reencoded(self, tmp_path, append, kws):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-IPTC:City=Málaga",
+                       "-IPTC:By-line=José", "-IPTC:By-line=Ana",
+                       "-IPTC:Keywords=Niño", "-IPTC:Keywords=b")
+        for _ in range(2):
+            _app_write(f, PhotoMetadata(title="T", caption="C",
+                                        keywords=["Nîmes", "x"]),
+                       append_keywords=append)
+        t = _tags(f, "-IPTC:all")
+        assert t["IPTC:City"] == "Málaga"
+        assert t["IPTC:By-line"] == ["José", "Ana"]
+        assert t["IPTC:Keywords"] == kws
+
+    def test_multi_line_caption(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a & b.jpg")
+        cap = "Line one & <b> é &amp;\n\nLine $two @x \\"
+        _app_write(f, PhotoMetadata(title="A & B", caption=cap, keywords=["R&B"]))
+        t = _tags(f, "-XMP:Title", "-XMP:Description", "-IPTC:Keywords")
+        assert t["XMP:Description"] == cap
+        assert t["XMP:Title"] == "A & B" and t["IPTC:Keywords"] == "R&B"
+
+
+# ── Skip photos that are already complete (v1.8.4) ──
+
+@needs_exiftool
+class TestSkipComplete:
+    """Richard: run a folder again and only its new or failed photos go to
+    the model. Complete means a title, a caption and keywords on file."""
+
+    def _dng(self, path, *args):
+        tif = path.with_suffix(".tif")
+        Image.new("RGB", (32, 32)).save(str(tif))
+        raw = tif.rename(path)
+        if args:
+            photoscribe._run([MetadataWriter.find_exiftool(),
+                              "-overwrite_original", *args, str(raw)],
+                             capture_output=True)
+        return raw
+
+    def test_find_complete(self, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        no_kw = _seed_jpeg(tmp_path / "nokw.jpg", "-XMP:Title=T",
+                           "-XMP:Description=C")
+        junk = _seed_jpeg(tmp_path / "junk.jpg", "-XMP:Title=T",
+                          "-EXIF:ImageDescription=" + " " * 31,
+                          "-IPTC:Keywords=k")
+        bare = _seed_jpeg(tmp_path / "bare.jpg")
+        files = [str(f) for f in (full, no_kw, junk, bare)]
+        assert MetadataWriter.find_complete(files) == {str(full)}
+        # Several ExifTool calls give the same answer as one
+        assert MetadataWriter.find_complete(files, chunk=1) == {str(full)}
+
+    def test_sidecar_and_raw_together(self, tmp_path):
+        # Title in the RAW, caption and keywords in the Lightroom sidecar
+        raw = self._dng(tmp_path / "a.dng", "-XMP:Title=q00488")
+        photoscribe._run([MetadataWriter.find_exiftool(), "-o",
+                          str(tmp_path / "a.xmp"), "-XMP:Description=Cap",
+                          "-XMP:Subject=pub", str(raw)], capture_output=True)
+        assert MetadataWriter.find_complete(
+            [str(raw)], use_sidecar=True, adobe_naming=True) == {str(raw)}
+        # Without sidecars, the RAW alone isn't complete
+        assert MetadataWriter.find_complete([str(raw)]) == set()
+
+    def test_missing_and_odd_paths(self, tmp_path):
+        odd = _seed_jpeg(tmp_path / "Café & co $x.jpg", "-XMP:Title=T",
+                         "-XMP:Description=C", "-XMP:Subject=k")
+        gone = str(tmp_path / "gone.jpg")
+        assert MetadataWriter.find_complete([gone, str(odd)]) == {str(odd)}
+
+    def _run(self, monkeypatch, photos, **kw):
+        sent = []
+        w = make_worker(photos=photos, backend="openai", describe_people=False,
+                        **kw)
+        monkeypatch.setattr(w, "_encode_image", lambda fp: "img")
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+
+        def model(img, prompt):
+            sent.append(1)
+            return json.dumps({"title": "N", "caption": "M", "keywords": ["z"]})
+        monkeypatch.setattr(w, "_call_openai", model)
+        status, results = {}, {}
+        w.progress.connect(lambda i, s: status.__setitem__(i, s))
+        w.result.connect(lambda i, r: results.__setitem__(i, r))
+        w.run()
+        return status, results, len(sent)
+
+    def test_worker_skips_complete_photos(self, qapp, monkeypatch, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        new = _seed_jpeg(tmp_path / "new.jpg")
+        photos = [PhotoItem(filepath=str(f), filename=f.name) for f in (full, new)]
+        status, results, calls = self._run(monkeypatch, photos,
+                                           skip_complete=True)
+        assert status[0] == "skipped" and 0 not in results
+        assert 1 in results and calls == 1
+
+    def test_off_by_default_and_regenerate_forces(self, qapp, monkeypatch, tmp_path):
+        full = _seed_jpeg(tmp_path / "full.jpg", "-XMP:Title=T",
+                          "-XMP:Description=C", "-IPTC:Keywords=k")
+        photos = [PhotoItem(filepath=str(full), filename="full.jpg")]
+        assert self._run(monkeypatch, photos)[2] == 1
+        photos[0].status = "pending"
+        assert self._run(monkeypatch, photos, skip_complete=True,
+                         force_paths=[str(full)])[2] == 1
+
+    def test_posts_only_never_skips(self):
+        w = make_worker(post_targets=["instagram"], posts_only=True,
+                        skip_complete=True)
+        assert w.skip_complete is False
+
+
+# ── Menus: visible arrow, and disabled looks disabled (v1.8.5) ──
+
+class TestMenus:
+    """The DAM menu is off without sidecars, but looked the same, so clicking
+    it seemed broken."""
+
+    def _pixels(self, combo, x0, x1):
+        img = combo.grab().toImage()
+        ratio = img.devicePixelRatio()
+        return {img.pixelColor(x, y).name()
+                for x in range(int(x0 * ratio), int(x1 * ratio))
+                for y in range(int(10 * ratio), img.height() - int(10 * ratio))}
+
+    def test_every_menu_has_an_arrow(self, qapp):
+        from PySide6.QtWidgets import QComboBox
+        win = photoscribe.PhotoScribe()
+        win.setStyleSheet(photoscribe.STYLESHEET)
+        menus = [c for c in win.findChildren(QComboBox)]
+        assert len(menus) >= 8
+        assert all(isinstance(c, photoscribe.ComboBox) for c in menus)
+        c = win.sidecar_naming_combo
+        assert len(self._pixels(c, c.width() - 21, c.width() - 11)) > 1
+
+    def test_dam_menu_greys_out_without_sidecars(self, qapp):
+        win = photoscribe.PhotoScribe()
+        win.setStyleSheet(photoscribe.STYLESHEET)
+        c = win.sidecar_naming_combo
+        win.sidecar_check.setChecked(True)
+        on = self._pixels(c, 8, 60)
+        win.sidecar_check.setChecked(False)
+        assert not c.isEnabled()
+        assert self._pixels(c, 8, 60) != on
+
+
+# ── Generate only some fields, API key and GPS overwrite (fork) ───
+
+class TestPartialGeneration:
+    def test_unrequested_fields_are_dropped_and_recorded(self, qapp, monkeypatch):
+        w = make_worker(photos=[PhotoItem(filepath="x.jpg", filename="x.jpg")],
+                        generate_caption=False, generate_keywords=False)
+        monkeypatch.setattr(w, "_encode_image", lambda f: "img")
+        monkeypatch.setattr(w, "_call_ollama", lambda i, p: (
+            '{"title": "T", "caption": "C", "keywords": ["k"]}'))
+        got = []
+        w.result.connect(lambda i, m: got.append(m))
+        w.run()
+        assert (got[0].title, got[0].caption, got[0].keywords) == ("T", "", [])
+        assert got[0].skipped_fields == ["caption", "keywords"]
+
+    @needs_exiftool
+    def test_write_leaves_ungenerated_fields_alone(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Title=Old", "-XMP:Description=Mine",
+                       "-XMP:Subject=gull", "-IPTC:Keywords=gull")
+        _app_write(f, PhotoMetadata(title="New",
+                                    skipped_fields=["caption", "keywords"]))
+        assert MetadataWriter.read_existing_metadata(str(f)) == ("New", "Mine", ["gull"])
+
+    @needs_exiftool
+    def test_sidecar_leaves_ungenerated_fields_alone(self, tmp_path):
+        raw = tmp_path / "a.cr2"
+        raw.write_bytes(b"not a real raw")
+        MetadataWriter._write_sidecar(raw, PhotoMetadata(
+            title="Old", caption="Mine", keywords=["gull"]))
+        MetadataWriter._write_sidecar(raw, PhotoMetadata(
+            title="New", skipped_fields=["caption", "keywords"]))
+        assert MetadataWriter.read_existing_metadata(
+            str(tmp_path / "a.cr2.xmp")) == ("New", "Mine", ["gull"])
+
+    @needs_exiftool
+    def test_typed_text_is_written_even_if_not_generated(self, tmp_path):
+        f = _seed_jpeg(tmp_path / "a.jpg", "-XMP:Description=Mine")
+        _app_write(f, PhotoMetadata(title="T", caption="Typed",
+                                    skipped_fields=["caption"]))
+        assert MetadataWriter.read_existing_metadata(str(f))[1] == "Typed"
+
+
+class TestRequestSettings:
+    @pytest.mark.parametrize("backend", ["ollama", "openai"])
+    def test_key_and_timeout_are_sent(self, monkeypatch, backend):
+        seen = {}
+        monkeypatch.setattr(photoscribe.requests, "post",
+                            lambda url, **kw: (seen.update(kw), _Resp())[1])
+        w = make_worker(api_key="k", timeout=42)
+        getattr(w, "_call_" + backend)("img", "p")
+        assert seen["headers"] == {"Authorization": "Bearer k"}
+        assert seen["timeout"] == 42
+
+
+class TestGpsOverwrite:
+    def _prompt(self, monkeypatch, found, **kw):
+        monkeypatch.setattr(MetadataWriter, "read_keywords", lambda f: [])
+        monkeypatch.setattr(photoscribe, "resolve_photo_location", lambda *a: found)
+        w = make_worker(context="Location: Kiama; Event: Regatta", gps_lookup=True,
+                        has_manual_location=True, **kw)
+        return w._build_prompt(PhotoItem(filepath="x.jpg", filename="x.jpg"))
+
+    def test_typed_location_wins_by_default(self, monkeypatch):
+        p = self._prompt(monkeypatch, "Gerroa")
+        assert "Kiama" in p and "Gerroa" not in p
+
+    def test_overwrite_replaces_typed_location_only(self, monkeypatch):
+        p = self._prompt(monkeypatch, "Gerroa", gps_overwrite=True)
+        assert "Gerroa" in p and "Kiama" not in p and "Regatta" in p
+
+    def test_photo_without_gps_keeps_typed_location(self, monkeypatch):
+        assert "Kiama" in self._prompt(monkeypatch, "", gps_overwrite=True)
+
+
+def test_window_generates_with_every_setting(qapp, monkeypatch):
+    """The window's settings must match what the worker accepts."""
+    w = photoscribe.PhotoScribe()
+    worker = OllamaWorker(**w._worker_settings(post_targets=[]))
+    assert worker.prompt_skills and worker.timeout == w.timeout_spinbox.value()
+    w._toggle_theme()
+    w._toggle_theme()
