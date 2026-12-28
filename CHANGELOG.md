@@ -2,6 +2,14 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.7] — 2026-12-28
+
+### Added
+- **Lightroom keyword lists in CSV form can be imported**, as well as text files: four Y/N columns followed by the indented keyword. Keywords with *Include On Export* set to N group others and are not used as tags, like `[bracketed]` ones in a text file.
+
+### Changed
+- **A keyword in your hierarchy wins over a loose one with the same name.** If `tree` is under `Nature|Plant` and also on its own at the top level, the first is used. Before, the word was treated as ambiguous and Strict left it out. Words with several places in the hierarchy are still never guessed.
+
 ## [1.8.5.6] — 2026-12-28
 
 ### Changed

@@ -191,14 +191,14 @@ If you need consistent keywording across your catalogue, paste in your keyword l
 If you keep a structured keyword list in Lightroom Classic, PhotoScribe can use it instead of adding new tags:
 
 1. In Lightroom, choose **Metadata → Export Keywords**.
-2. In PhotoScribe's **Keywords** tab, press **Import Lightroom Keywords…** and pick that file.
+2. In PhotoScribe's **Keywords** tab, press **Import Lightroom Keywords…** and pick that file. Both text (`.txt`) and CSV (`.csv`) lists work.
 3. Tick **Strict** if only keywords from the list should ever be written.
 
 Generated keywords are matched to yours by name, synonym, plural or British/American spelling, so "seagulls" becomes your `Gull`, stored as `Animals|Birds|Gull`. After generating, the **Log** lists the words that didn't match. Adding the useful ones to Lightroom as keywords or synonyms improves the next run: export to the same file and PhotoScribe picks up the changes.
 
-If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Type the full path in Results, for example `Food|Fruit|Orange`.
+If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Type the full path in Results, for example `Food|Fruit|Orange`. The exception is a keyword lying loose at the top level: the one in your hierarchy is used instead.
 
-Try it on a few copies first and check the result in Lightroom. There is a [sample list](samples/lightroom_keywords_sample.txt) to experiment with.
+Try it on a few copies first and check the result in Lightroom. There is a sample list to experiment with, as [text](samples/lightroom_keywords_sample.txt) and [CSV](samples/lightroom_keywords_sample.csv).
 
 ### Options
 

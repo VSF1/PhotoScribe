@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.6"
+APP_VERSION = "1.8.5.7"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -6147,7 +6147,7 @@ class PhotoScribe(QMainWindow):
     def _import_keyword_tree(self):
         path, _ = QFileDialog.getOpenFileName(
             self, "Import Lightroom Keywords", "",
-            "Text Files (*.txt);;All Files (*)")
+            "Keyword Lists (*.txt *.csv);;All Files (*)")
         if path:
             self._set_keyword_tree(path)
 
