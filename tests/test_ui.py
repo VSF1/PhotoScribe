@@ -23,7 +23,8 @@ def test_clear_all_button(qtbot):
     qtbot.addWidget(window)
 
     window._on_files_dropped(["/fake/path1.jpg", "/fake/path2.jpg"])
-    assert window.photo_table.rowCount() == 2
+    # Files load on a background thread
+    qtbot.waitUntil(lambda: window.photo_table.rowCount() == 2, timeout=5000)
 
     qtbot.mouseClick(window.clear_btn, Qt.LeftButton)
 

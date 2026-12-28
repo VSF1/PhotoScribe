@@ -32,6 +32,9 @@ a = Analysis(
     binaries=rawpy_binaries + heif_binaries,
     datas=pyside6_datas + rawpy_datas + heif_datas + [
         ('logo.png', '.'),
+        ('prompt_skills', 'prompt_skills'),
+        ('style.qss', '.'),
+        ('style_light.qss', '.'),
     ],
     hiddenimports=(
         rawpy_hiddenimports

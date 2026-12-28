@@ -2,6 +2,93 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.2] — 2026-12-28
+
+### Added
+- **Match keywords to your Lightroom keyword list.** Import the file from Lightroom Classic's *Metadata → Export Keywords* in the Keywords tab. Generated keywords are then translated to yours by name, synonym, plural or spelling, and written with their full hierarchy (`Animals|Birds|Gull`). A word that fits several keywords is never guessed. Words with no match are listed in the Log.
+- **Strict mode** writes only keywords that are in the list. If none match, the keywords already in the file are kept.
+- When appending, a keyword the file already has without its hierarchy now gets it.
+
+## [1.8.5.1] — 2026-12-28
+
+### Changed
+- **Merged PhotoScribe 1.7.0 to 1.8.5** from the original project (entries below), keeping this fork's themes, backend selection, API key, prompt skills, face tags, image detail and Generate options.
+- "Overwrite existing location with GPS data" now works per photo: a photo's own GPS or place name replaces the typed location, and photos without one still use it. Neither the date nor the location of the first photo is applied to the whole batch any more.
+- Recommend Model and the remote model suggestions both list Gemma 4.
+
+### Fixed
+- Generating no longer fails with a `NameError` when the AI worker starts.
+- Unticking Title, Caption or Keywords under Generate leaves that field in the file as it was, instead of blanking it on write.
+- The API key and timeout are now sent with requests to OpenAI-compatible servers.
+- Packaged builds include the prompt skills, and the macOS and Windows builds include the stylesheets.
+
+## [1.8.5] — 2026-12-24
+
+### Fixed
+- **Menus that are switched off now look switched off.** The DAM menu only applies when "Write to XMP sidecar for RAW files" is ticked, and is disabled otherwise, but it looked the same either way, so clicking it seemed to do nothing. Disabled menus are now grey, and hovering over the DAM menu explains what it does and which option turns it on.
+- **Drop-down menus have an arrow**, so they no longer look like text boxes.
+- **The DAM menu is wide enough for its text.** The end of "(photo.xmp)" was cut off.
+
+## [1.8.4] — 2026-12-17
+
+### Added
+- **Skip photos that already have a title, caption and keywords.** A new option in Settings leaves those photos out before anything is sent to the model, so a folder can be run again after adding photos or after some failed, and only the unfinished ones are processed. It reads what is in each file (and, for RAW files, its .xmp sidecar first), so photos captioned in Lightroom or other software are skipped too. Camera text in the caption field doesn't count. Skipped photos show as Skipped in the list, and Regenerate on a photo always processes it. Off by default.
+- **PhotoScribe in the Linux applications menu.** On Linux, `install.sh` now adds a launcher to `~/.local/share/applications`, so after the first install PhotoScribe opens from the menu or dock without running the script again. Run `./install.sh` again after updating, in case dependencies changed.
+
+## [1.8.3] — 2026-12-02
+
+### Added
+- **Separate settings for existing titles and captions, with an option to add to them.** The single "Skip title/caption" checkbox is now two menus, each offering Replace, Keep existing or Add to existing. Adding puts the new text after the old, so a title holding the ID "ID-0042" becomes "ID-0042 – Dune grass at sunrise". Editing in Results and writing again in the same session starts from the original, so text doesn't pile up; adding to the same files in a later session does add more. If you had the checkbox ticked, both menus start on Keep existing. IPTC titles stop at 64 characters, so a long combined title is cut there, while the XMP title keeps all of it.
+
+### Fixed
+- **Text written by the camera no longer counts as a caption.** Some cameras fill the EXIF description with "OLYMPUS DIGITAL CAMERA", "SONY DSC", a file path or blank spaces (31 of them, in some Sony ARW files, issue #27). With skip ticked, PhotoScribe took that for a caption and never wrote a new one. Those, and a description that only repeats the title, are now ignored.
+- **darktable keywords and accented text now work when writing into the photo.** The fixes in 1.6.2 (`lr:HierarchicalSubject`) and 1.5.4 (UTF-8 IPTC) had reached sidecars and some internal functions, but not the one the window uses to write into files. All embedded writes now share the same code. Accented IPTC text already in a file, such as a city or byline, is converted to UTF-8 along with it. Replacing keywords now also clears old hierarchical keywords inside the photo, as it already did in sidecars.
+- **Keep existing works for RAW files with the title inside the RAW.** Only the sidecar was checked before.
+- **New sidecars get PhotoScribe's title and keywords even if the RAW has its own.** When a RAW already had an embedded title, caption or keywords, the first sidecar made from it kept those and dropped the new ones.
+- **Captions with line breaks are written in full.** The text after the first line break was passed to ExifTool as a separate instruction.
+- **If existing text can't be read, the file is reported as an error** when PhotoScribe has been asked to keep or add to it. Previously it was treated as empty and overwritten.
+- **Numeric titles are read exactly as written**, so "2024.10" no longer shows as "2024.1".
+
+## [1.8.2] — 2026-10-14
+
+### Fixed
+- **Writing metadata to a large batch no longer stalls, and PhotoScribe no longer crashes when closed during a write.** Reported from Windows with a crash dump, on a batch of about 140 files. ExifTool sends its warnings down a separate channel that PhotoScribe wasn't reading. That channel holds only 4KB on Windows, so after enough warnings ExifTool stopped and waited for room that never came, and the write sat part-way through for good. Closing the window at that point shut the app down around the stuck write, which Windows reported as a crash. The warnings are now read as they arrive, so the write runs to the end. On a Mac the same stall needed about 280 files with warnings; a test batch that stopped at file 275 of 320 now writes all 320.
+- **Closing the window while work is in progress is now safe.** If metadata is still being written, PhotoScribe asks before quitting, then stops cleanly after the current file. Previously only a running Generate was waited for, so quitting during a write, a model download or a Write posts could crash on the way out.
+- **A write that fails part-way is reported as failed.** If ExifTool stopped unexpectedly, the remaining files were counted as written. They are now listed as errors.
+
+### Changed
+- **ExifTool's warnings appear in the Log.** A file that was written with a warning, such as a keyword longer than the 64 characters IPTC allows, now says so beside its entry.
+
+## [1.8.1] — 2026-10-06
+
+### Fixed
+- **Look up now finds places OpenStreetMap only knows part of.** A location like "Shoalhaven River Estuary, Shoalhaven Heads" came back "not found", because OpenStreetMap has no feature by that full name. When the full text doesn't match, Look up now drops the leading parts one at a time and uses the first that does ("Shoalhaven Heads"), and the status says which part it used. It never settles for a match as broad as a state or country, since a pin in the middle of New South Wales is worse than none.
+
+## [1.8.0] — 2026-10-06
+
+### Added
+- **GPS for photos from cameras that don't record it.** New GPS and Track rows in Batch Context write coordinates into photos that have none. Photos that already carry GPS always keep their own. Coordinates go into the file's EXIF, or into the XMP sidecar when writing sidecars for RAW files.
+- **Coordinates for a whole batch.** Type latitude and longitude, or press **Look up** to find them for the place typed into Location via OpenStreetMap. The first lookup asks permission, because the place name is sent to an outside service. After that, coordinates are looked up automatically a moment after you finish typing a location. Locations PhotoScribe fills in from folder names are never looked up automatically, so a folder called "Berry" can't quietly geotag a batch to Berry, Kentucky.
+- **Per-photo positions from a GPX track.** Record a track on your phone while shooting, then press **Load GPX…** (several files at once is fine). Each photo's capture time is matched to the track, interpolating between points up to 10 minutes apart and otherwise accepting a point within 2 minutes, and the status line reports how many photos matched. A track match is used ahead of the batch coordinates. **Camera clock** sets the zone the camera's clock was on, for when it was left on home time while travelling; Auto uses the zone saved in the photo, then this computer's.
+- With *Look up location from GPS coordinates* ticked, photos matched to a track get a place name in their caption and keywords, as photos from a GPS camera already did.
+
+## [1.7.0] — 2026-09-28
+
+### Added
+- **Captions for different destinations.** A new Outputs card chooses what the caption written into the photo is for. Catalogue is the existing factual style and stays the default. Stock writes literal titles, 25 to 45 keywords ordered most important first, no brand names or subjective praise, and uses the editorial caption format when a photo shows identifiable people or brands. Flickr writes a gallery-style description and tags, since Flickr reads them from the file on upload.
+- **Ready-to-paste posts for Instagram, Facebook, Threads / Bluesky and Mastodon, plus alt text.** Tick the ones you want, then press **Write posts** on a photo in Results to write them for that photo, without touching its title, caption or keywords. Most photos in a batch never get posted, so this keeps Generate fast. To write them for every photo during Generate instead, tick *Write posts for every photo during Generate*. Each post has a copy button and a character count that turns red past that platform's limit, and posts are included in CSV exports and restored with saved progress. They are never written into the photo: those platforms strip embedded metadata on upload, and hashtags don't belong in a catalogue. Mastodon hashtags are written in CamelCase so screen readers can say them.
+- **An option to write posts in the first person**, as the photographer sharing their own photo. It is limited to reactions to the photo itself; the model is told not to invent when you were there, what you did, or that it's a favourite spot, which it did readily in testing until told otherwise.
+- **Copy buttons on Title, Caption and Keywords** in Results as well.
+- **A warning when generation is crawling.** If the model writes fewer than 8 tokens a second, the log says so once and explains why: it almost always means the model is too big for the memory available and is being read back from disk as it runs. Measured on a 32GB M2 Max, Gemma 4 12B ran at 33 tokens a second and held it, while a 27B and a 26B-A4B that didn't fit ran at 3 to 6. Nothing errors in that state, so without the warning it just looks like PhotoScribe is slow.
+
+### Changed
+- **Recommend Model now suggests Gemma 4, and leaves real headroom.** It previously named Gemma 3 and counted 70% of a Mac's memory as usable, ignoring Lightroom and everything else running. It now recommends Gemma 4 E2B, E4B, 12B or the 26B-A4B mixture-of-experts model by total memory: 12B for 24 to 32GB Macs and 12 to 16GB graphics cards, 26B-A4B from 48GB or a 24GB card. 12GB cards were previously sent to the 4B, though the 12B fits them easily. On a Mac it now advises an MLX build in LM Studio rather than Q4_K_M, which is the GGUF term.
+- When several models are available, a Gemma 4 12B is selected by default.
+- The Results detail panel now scrolls, so a photo with several posts fits, and the preview no longer pushes the right-hand edge out of view.
+
+### Internal
+- The test suite no longer reads or writes your real PhotoScribe settings. The app opens its preferences with a Qt constructor that always uses the system store, so tests were loading live settings and failed once posts were ticked. They now get a throwaway settings file.
+
 ## [1.6.3.1] — 2026-08-18
 
 ### Fixed
