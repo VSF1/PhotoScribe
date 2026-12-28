@@ -104,11 +104,11 @@ if command -v ollama &>/dev/null; then
         echo -e "${GREEN}✓${NC} Ollama is running"
 
         MODELS=$(curl -s http://localhost:11434/api/tags | grep -oE '"name":"[^"]*"' | sed 's/"name":"//;s/"//')
-        if echo "$MODELS" | grep -qi "gemma3"; then
+        if echo "$MODELS" | grep -qiE "gemma[34]"; then
             echo -e "${GREEN}✓${NC} Vision model found"
         else
-            echo -e "${YELLOW}⚠${NC} No Gemma 3 model found. Recommended: ollama pull gemma3:4b"
-            echo "  For best results: ollama pull gemma3:12b"
+            echo -e "${YELLOW}⚠${NC} No Gemma 4 model found. Recommended: ollama pull gemma4:12b-it-qat"
+            echo "  For less memory: ollama pull gemma4:e4b-it-qat"
         fi
     else
         echo -e "${YELLOW}⚠${NC} Ollama installed but not running. Start it with: ollama serve"
@@ -120,8 +120,8 @@ else
     echo "  Install from: https://ollama.com/download"
     echo ""
     echo "  After installing Ollama, pull a vision model:"
-    echo "    ollama pull gemma3:4b    (smaller, faster, ~3GB)"
-    echo "    ollama pull gemma3:12b   (better quality, ~8GB)"
+    echo "    ollama pull gemma4:12b-it-qat   (most computers, ~7.2GB)"
+    echo "    ollama pull gemma4:e4b-it-qat   (less memory, ~6.1GB)"
     echo ""
     read -p "  Continue setup anyway? (y/n) " -n 1 -r
     echo
