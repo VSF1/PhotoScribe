@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.2"
+APP_VERSION = "1.8.5.3"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -81,6 +81,7 @@ from PySide6.QtGui import (
 
 from collapsible_groupbox import CollapsibleGroupBox
 from keyword_tree import KeywordTree
+import secret_store
 
 
 # ─────────────────────────────────────────────────────────
@@ -1046,6 +1047,15 @@ class OllamaWorker(QThread):
         return "the " + " and ".join(
             filter(None, [", ".join(names[:-1]), names[-1]]))
 
+    def _skill(self, name, **values):
+        """A prompt_skills/ fragment with its {placeholders} filled in, or ""
+        if there's no such file. Not str.format(): these files are for users
+        to edit, and any other brace in them has to be harmless."""
+        text = self.prompt_skills.get(name, "")
+        for key, value in values.items():
+            text = text.replace("{" + key + "}", value)
+        return text
+
     def _build_prompt(self, photo=None, face_tags=None):
         """Construct the full prompt with context (per-photo, so it can weave in
         any person names already tagged on that specific image), using the
@@ -1081,7 +1091,7 @@ class OllamaWorker(QThread):
         context_at = None
         if ctx and 'context' in self.prompt_skills:
             context_at = len(parts)
-            parts.append(self.prompt_skills['context'].format(context=ctx))
+            parts.append(self._skill('context', context=ctx))
 
         # Location
         photo_location = ""
@@ -1099,20 +1109,14 @@ class OllamaWorker(QThread):
                                  r"Photographer|Additional context): )|$)",
                                  "", ctx, flags=re.S)
                     parts[context_at] = (
-                        self.prompt_skills['context'].format(context=ctx)
+                        self._skill('context', context=ctx)
                         if ctx else "")
                 # Phrase this as an instruction, not a permission. Stating only
                 # "taken at X" (or worse, only forbidding other places) leaves
                 # the place name in the keywords and out of the prose — the
                 # same trap the Lightroom plugin hit. Tell it to use the name.
-                parts.append(
-                    f"Location: this photo was taken at {photo_location}. This "
-                    "is accurate information that has been provided to you, not "
-                    "a guess — name this place in the title AND in the caption, "
-                    "and include it in the keywords. Use the recognisable place "
-                    "name (the town, suburb, or locality) rather than a street "
-                    "address or house number."
-                )
+                # (The wording is in prompt_skills/location.txt.)
+                parts.append(self._skill('location', location=photo_location))
             elif not self._logged_no_location:
                 self._logged_no_location = True
                 self.log_message.emit(f"Location lookup: no GPS or place name found on {photo.filename} (further misses won't be logged)")
@@ -1154,21 +1158,9 @@ class OllamaWorker(QThread):
         if self.describe_people:
             persons = MetadataWriter.read_persons(photo.filepath) if photo else []
             if persons:
-                parts.append(
-                    "People named in this photo: " + ", ".join(persons) + ". "
-                    "Use these exact names when referring to them in the title and "
-                    "caption, and include them in the keywords. Never invent names. "
-                    "If other people appear who aren't named, refer to them neutrally "
-                    "(e.g. 'another person') without inventing names."
-                )
+                parts.append(self._skill('people_named', persons=", ".join(persons)))
             else:
-                parts.append(
-                    "If people are visible in the photo, describe their positions, "
-                    "roles, and actions (e.g. 'bride and groom exchanging rings', "
-                    "'group of hikers on a trail', 'child playing in the sand'). "
-                    "Do not attempt to identify individuals by name. Include "
-                    "people-related terms in the keywords where relevant."
-                )
+                parts.append(self._skill('people_generic'))
 
         # Existing keyword/species tags already on the file (e.g. bird names
         # from a specialist tagger like SuperPicky). Local generalist vision
@@ -1192,41 +1184,25 @@ class OllamaWorker(QThread):
         # of generic machine labels, and trusting those launders them into the
         # user's metadata. Count is the only reliable signal between the two.
         if existing_tags and len(existing_tags) <= self._DELIBERATE_TAG_LIMIT:
-            parts.append(
-                "This photo has already been tagged with: "
-                + ", ".join(existing_tags) + ". "
-                "These were applied deliberately and are likely accurate. Use "
-                "the specific ones (species, named places, events) in the title "
-                "and caption where they fit what you see — you could not "
-                "identify them on your own — and keep them in the keywords. "
-                "Ignore any that clearly don't match the image."
-            )
+            parts.append(self._skill(
+                'existing_keywords', existing_keywords=", ".join(existing_tags)))
         elif existing_tags:
-            parts.append(
-                "For reference, this photo carries a large number of existing "
-                "tags, which look automatically generated and may or may not be "
-                "accurate: "
-                + ", ".join(existing_tags[:self._MAX_TAG_HINTS]) + ". "
-                "Treat them as hints, not as facts. Use one only if it names "
-                "something specific that the photo plainly shows. Ignore "
-                "generic descriptive labels and anything that doesn't match "
-                "what you see. Do not copy this list into the keywords: choose "
-                "the keywords yourself, from what is actually in the photo."
-            )
+            parts.append(self._skill(
+                'existing_keywords_many', existing_keywords=", ".join(
+                    existing_tags[:self._MAX_TAG_HINTS])))
 
         # Names from face regions, unless they were already given above.
         if face_tags and 'face_tags' in self.prompt_skills:
             known = {p.lower() for p in persons}
             names = [n for n in face_tags if n.lower() not in known]
             if names:
-                parts.append(self.prompt_skills['face_tags'].format(
-                    names=", ".join(names)))
+                parts.append(self._skill('face_tags', names=", ".join(names)))
 
         if (self.keywords_list and self.generate_keywords
                 and not self.posts_only
                 and 'keyword_vocabulary' in self.prompt_skills):
             vocab = ", ".join(self.keywords_list[:200])
-            parts.append(self.prompt_skills['keyword_vocabulary'].format(vocabulary=vocab))
+            parts.append(self._skill('keyword_vocabulary', vocabulary=vocab))
 
         if self.post_targets:
             instr = {pid: text for pid, _, _, text in POST_TARGETS}
@@ -1296,7 +1272,7 @@ class OllamaWorker(QThread):
             fmt = "{" + ", ".join(items) + "}"
         if 'output_format' in self.prompt_skills:
             parts.append(
-                self.prompt_skills['output_format'].replace("{format}", fmt))
+                self._skill('output_format', format=fmt))
 
         return "\n\n".join(p.strip() for p in parts if p.strip())
 
@@ -2751,40 +2727,24 @@ class DropZone(QFrame):
         super().__init__()
         self.setAcceptDrops(True)
         self.setMinimumHeight(120)
-        self.setStyleSheet("""
-            DropZone {
-                border: 2px dashed #3a3a42;
-                border-radius: 12px;
-                background-color: #1e1e22;
-            }
-            DropZone:hover {
-                border-color: #e8a23a;
-                background-color: #222226;
-            }
-        """)
+        # Colours are in style.qss and style_light.qss
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignCenter)
         layout.setSpacing(6)
 
         icon_label = QLabel("📷")
-        icon_label.setStyleSheet(
-            "font-size: 22px; background-color: #232326; border: 1px solid #2f2f35;"
-            "border-radius: 10px; padding: 8px;"
-        )
+        icon_label.setObjectName("dropIcon")
         icon_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(icon_label, alignment=Qt.AlignCenter)
 
         text_label = QLabel("Drop photos here or click Browse")
         text_label.setObjectName("dropLabel")
         text_label.setAlignment(Qt.AlignCenter)
-        text_label.setStyleSheet("background: transparent; border: none;")
         layout.addWidget(text_label)
 
         formats_label = QLabel("JPEG  ·  HEIC  ·  TIFF  ·  PNG  ·  RAW  ·  DNG  ·  CR2/CR3  ·  NEF  ·  ARW  ·  ORF  ·  RAF")
-        formats_label.setStyleSheet(
-            "color: #56545a; font-size: 11px; background: transparent; border: none;"
-        )
+        formats_label.setObjectName("dropFormats")
         formats_label.setAlignment(Qt.AlignCenter)
         layout.addWidget(formats_label)
 
@@ -3137,6 +3097,9 @@ class PhotoScribe(QMainWindow):
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setPlaceholderText("Optional, for remote/hosted models")
         self.api_key_edit.setEchoMode(QLineEdit.Password)
+        self.api_key_edit.setToolTip("Saved in your system keyring")
+        self.api_key_edit.editingFinished.connect(self._save_api_key)
+        self._saved_api_key = ""
         model_layout.addWidget(self.api_key_edit, 3, 1, 1, 3)
 
         self.timeout_label = QLabel("Timeout (s):")
@@ -4150,9 +4113,7 @@ class PhotoScribe(QMainWindow):
         if not url:
             url = "http://localhost:11434"
         self.ollama_url.setText(url)
-        api_key = self.settings.value("api_key", "")
-        if api_key:
-            self.api_key_edit.setText(api_key)
+        self._load_api_key()
         timeout = self.settings.value("timeout", "180")
         self.timeout_spinbox.setValue(int(timeout))
         prompt = self.settings.value("prompt", "")
@@ -4240,12 +4201,53 @@ class PhotoScribe(QMainWindow):
 
 
 
+    # ── API key (system keyring) ──
+    # The settings only record that a key was saved, so the keyring is left
+    # alone, and never asks to be unlocked, for people who don't use one.
+
+    def _load_api_key(self):
+        self._saved_api_key = ""
+        old = str(self.settings.value("api_key", "") or "")
+        if old:
+            # Up to 1.8.5.2 the key was stored in the settings as plain text
+            self.api_key_edit.setText(old)
+            if self._save_api_key():
+                self.log("Moved the API key from the settings file to the "
+                         "system keyring.")
+            return
+        self.settings.remove("api_key")
+        if self.settings.value("api_key_in_keyring", "false") != "true":
+            return
+        try:
+            self._saved_api_key = secret_store.load_api_key()
+            self.api_key_edit.setText(self._saved_api_key)
+        except secret_store.SecretStoreError as e:
+            self.log(f"Could not read the API key from the system keyring: {e}")
+
+    def _save_api_key(self):
+        """Save the key if it changed. Returns False if the keyring failed:
+        the key then works until the app closes, but isn't written to disk."""
+        key = self.api_key_edit.text().strip()
+        if key == self._saved_api_key:
+            return True
+        try:
+            secret_store.save_api_key(key)
+        except secret_store.SecretStoreError as e:
+            self.log(f"Could not save the API key in the system keyring: {e}. "
+                     "It will be used until PhotoScribe closes.")
+            return False
+        self._saved_api_key = key
+        self.settings.setValue("api_key_in_keyring", "true" if key else "false")
+        self.settings.remove("api_key")
+        self.settings.sync()
+        return True
+
     def _save_settings(self):
         # Persist settings
         
         # LLM settings
         self.settings.setValue("ollama_url", self.ollama_url.text())
-        self.settings.setValue("api_key", self.api_key_edit.text())
+        self._save_api_key()
         self.settings.setValue("timeout", self.timeout_spinbox.value())
         self.settings.setValue("prompt", self.prompt_edit.toPlainText())
         self.settings.setValue("backend", self.backend)
@@ -4405,7 +4407,7 @@ class PhotoScribe(QMainWindow):
             prompt=self.prompt_edit.toPlainText(),
             context=self._get_context_string(),
             ollama_url=self.ollama_url.text().rstrip("/"),
-            api_key=self.api_key_edit.text() or (
+            api_key=self.api_key_edit.text().strip() or (
                 os.environ.get("OPENAI_API_KEY")
                 if self.backend == "openai_api" else None),
             timeout=self.timeout_spinbox.value(),
@@ -4614,7 +4616,7 @@ class PhotoScribe(QMainWindow):
 
     def _refresh_models(self):
         url = self.ollama_url.text().rstrip("/")
-        api_key = self.api_key_edit.text()
+        api_key = self.api_key_edit.text().strip()
 
         # OpenAI API has a fixed list, no discovery needed
         if self.backend == "openai_api":
@@ -6644,7 +6646,7 @@ class PhotoScribe(QMainWindow):
 
             def run(self_thread):
                 url = self.ollama_url.text().rstrip("/")
-                api_key = self.api_key_edit.text()
+                api_key = self.api_key_edit.text().strip()
                 headers = {"Content-Type": "application/json"}
                 if api_key:
                     headers["Authorization"] = f"Bearer {api_key}"

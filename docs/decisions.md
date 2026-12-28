@@ -18,6 +18,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 | [12](#12-leave-fields-alone-if-they-werent-generated) | Leave fields alone if they weren't generated | Fork |
 | [13](#13-add-a-fourth-number-to-the-upstream-version) | Add a fourth number to the upstream version | Fork |
 | [14](#14-translate-keywords-in-code-from-lightrooms-export) | Translate keywords in code, from Lightroom's export | Fork |
+| [15](#15-keep-the-api-key-in-the-system-keyring) | Keep the API key in the system keyring | Fork |
 
 ## 1. Run the AI locally by default
 
@@ -89,7 +90,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Why.** The wording can be changed without touching the code.
 
-**Cost.** The files must be included in every package. If one is missing, its instruction is left out. The move is incomplete: four files aren't used yet, as [Architecture](architecture.md#what-goes-into-the-prompt) explains.
+**Cost.** The files must be included in every package. If one is missing, its instruction is left out. Some texts are still in the code, as [Architecture](architecture.md#what-goes-into-the-prompt) explains.
 
 ## 10. Support the OpenAI API
 
@@ -97,7 +98,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Why.** The history gives no reason. It lets people without suitable hardware use the app.
 
-**Cost.** Photos leave the computer, which goes against decision 1 and upstream's contribution rules, so this is unlikely to be accepted upstream. The key is stored unencrypted.
+**Cost.** Photos leave the computer, which goes against decision 1 and upstream's contribution rules, so this is unlikely to be accepted upstream. See decision 15 for how the key is stored.
 
 ## 11. Keep themes in stylesheet files
 
@@ -105,7 +106,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Why.** It allows a light theme as well as a dark one.
 
-**Cost.** Upstream style changes must be copied into both files by hand. Some widgets still set their own colours in code, so the drop area stays dark in the light theme.
+**Cost.** Upstream style changes must be copied into both files by hand. Some widgets still set their own colours in code, so they look the same in both themes.
 
 ## 12. Leave fields alone if they weren't generated
 
@@ -132,3 +133,11 @@ The main design choices, with their reasons and costs. The reasons come from the
 **Cost.** The list must be exported again when it changes. Words with a similar meaning aren't matched unless they are synonyms in the list.
 
 **Not built yet.** Mapping unmatched words from a review screen, and suggestions from a local embedding model. Those should stay suggestions, because related words such as "heron" and "egret" aren't the same thing.
+
+## 15. Keep the API key in the system keyring
+
+**Decision.** Store the key with the `keyring` package. If that fails, use the key until the app closes and don't save it.
+
+**Why.** The settings file is plain text, so any backup or program that read it would have the key.
+
+**Cost.** One more dependency, which needs its backends and metadata included in packaged builds. Some Linux systems have no keyring, and a locked one may ask for a password. The app only opens the keyring if a key was saved.

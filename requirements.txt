@@ -4,3 +4,4 @@ requests>=2.31
 PyExifTool>=0.5
 rawpy>=0.21
 pillow-heif>=0.13
+keyring>=24

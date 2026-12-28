@@ -23,7 +23,7 @@ pytest tests/test_gps.py            # one file
 QT_QPA_PLATFORM=offscreen pytest    # without a display
 ```
 
-Running `tests/test_ui.py` by itself reads and saves your real PhotoScribe settings. The fixture that isolates them is in `tests/test_metadata.py`, so it only applies when that file runs too.
+The fixtures in `tests/conftest.py` keep every test away from your real settings and keyring.
 
 The tests use simulated model answers. Before a release, also generate and write a few copies of real photos with a real backend.
 
@@ -72,6 +72,7 @@ git merge --no-commit upstream/main
 Conflicts are normal in `photoscribe.py` and `CHANGELOG.md`. Git can also merge code cleanly that no longer works, so check these:
 
 - **Stylesheet.** Upstream keeps it in `photoscribe.py`. Drop that block and copy its changes into both `.qss` files.
+- **Test settings.** Upstream isolates them in `tests/test_metadata.py`. Here that is in `tests/conftest.py`.
 - **Prompt text.** Upstream keeps it in `_build_prompt()`. Move changes into the matching `prompt_skills/` file.
 - **Worker options.** `OllamaWorker.__init__` must accept everything `_worker_settings()` sends.
 - **Date and place.** Don't bring back filling the batch fields from the first photo ([decision 4](decisions.md#4-resolve-date-and-place-for-each-photo)).

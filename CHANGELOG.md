@@ -2,6 +2,16 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.3] — 2026-12-28
+
+### Changed
+- **The API key is stored in the system keyring**: Keychain on macOS, Credential Manager on Windows, and GNOME Keyring or KWallet on Linux. A key saved by an earlier version is moved there at the next start and removed from the settings file. Without a working keyring, a new key lasts until the app closes and is never written to disk.
+- **All prompt text in `prompt_skills/` is now used.** Editing `location.txt`, `people_named.txt`, `people_generic.txt` or `existing_keywords.txt` had no effect before. The new `existing_keywords_many.txt` covers photos with more than 8 keywords. The default prompts are unchanged.
+
+### Fixed
+- The drop area follows the light theme, and is highlighted while photos are dragged over it.
+- Curly brackets in an edited prompt file no longer make generation fail.
+
 ## [1.8.5.2] — 2026-12-28
 
 ### Added

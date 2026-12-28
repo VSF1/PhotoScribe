@@ -10,8 +10,8 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import photoscribe
 from keyword_tree import KeywordTree
 from photoscribe import MetadataWriter, PhotoItem, PhotoMetadata
-from test_metadata import (_app_write, _isolated_settings, _seed_jpeg, _tags,  # noqa: F401
-                           make_worker, needs_exiftool, qapp)
+from test_metadata import (_app_write, _seed_jpeg, _tags, make_worker,  # noqa: F401
+                           needs_exiftool, qapp)
 
 SAMPLE = Path(__file__).parent.parent / "samples" / "lightroom_keywords_sample.txt"
 

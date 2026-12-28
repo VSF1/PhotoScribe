@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.2, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.3, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -62,6 +62,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | Q4 | **Robustness.** One failed photo doesn't stop the batch. Malformed model output is repaired or retried once. |
 | Q5 | **Text fidelity.** Accented text and line breaks survive writing. |
 | Q6 | **Portability.** Run on macOS, Windows and Linux with Python 3.10 or later. |
+| Q7 | **Credentials.** The API key is kept in the system keyring and never written to disk by the app. |
 
 ## External dependencies
 
@@ -79,5 +80,4 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 ## Known gaps
 
 - The OpenAI API option sends photos to a cloud service. This conflicts with the "no data leaves your machine" promise in the README and with the CONTRIBUTING rule against cloud services, both inherited from upstream.
-- The API key is stored unencrypted in the app's settings.
 - If the configured server doesn't answer, the app also tries the default local ports, but it doesn't change the backend menu. When it connects to the other kind of server, generation fails until the user picks the matching backend.
