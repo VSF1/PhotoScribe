@@ -104,6 +104,11 @@ QComboBox QAbstractItemView {
     selection-background-color: #e8a23a;
     selection-color: #1a1a1e;
 }
+QComboBox:disabled {
+    background-color: #1e1e22;
+    border-color: #2a2a30;
+    color: #5f5f66;
+}
 QComboBox::drop-down {
     border: none;
     width: 24px;

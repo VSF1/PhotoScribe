@@ -21,6 +21,9 @@ a = Analysis(
     binaries=rawpy_binaries + heif_binaries,
     datas=pyside6_datas + rawpy_datas + heif_datas + [
         ('logo.png', '.'),
+        ('prompt_skills', 'prompt_skills'),
+        ('style.qss', '.'),
+        ('style_light.qss', '.'),
         # ExifTool is NOT bundled here — PyInstaller breaks its exiftool_files/
         # Perl layout. It's copied next to the .exe as a post-build step
         # (see the workflow / build instructions) and found at runtime via

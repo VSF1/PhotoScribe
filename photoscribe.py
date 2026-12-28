@@ -21,7 +21,8 @@ from pathlib import Path
 from io import BytesIO
 from dataclasses import dataclass, field
 from typing import Optional
-from datetime import datetime as _datetime
+from datetime import datetime as _datetime, timezone, timedelta
+import bisect
 
 import requests
 from PIL import Image
@@ -61,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.6.3.1"
+APP_VERSION = "1.8.5.1"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -71,11 +72,11 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QStyledItemDelegate, QStyle
 )
 from PySide6.QtCore import (
-    Qt, Signal, QThread, QSize, QMimeData, QTimer, QSettings, QUrl
+    Qt, Signal, QThread, QSize, QMimeData, QTimer, QSettings, QUrl, QRectF, QPointF
 )
 from PySide6.QtGui import (
     QPixmap, QImage, QDragEnterEvent, QDropEvent, QFont, QColor,
-    QPalette, QIcon, QAction, QPainter, QFontDatabase
+    QPalette, QIcon, QAction, QPainter, QFontDatabase, QPen, QPainterPath
 )
 
 from collapsible_groupbox import CollapsibleGroupBox
@@ -362,6 +363,7 @@ def read_location_fields(filepath: str) -> Optional[str]:
 # that results be cached. Photos from one shoot share a location, so caching
 # on rounded coordinates (4dp ≈ 11m) turns a whole folder into one request.
 _geocode_cache = {}
+_forward_geocode_cache = {}
 _geocode_lock = threading.Lock()
 _geocode_last_call = 0.0
 _GEOCODE_MIN_INTERVAL = 1.0
@@ -427,7 +429,76 @@ def _reverse_geocode_uncached(lat: float, lon: float) -> Optional[str]:
     return None
 
 
-def resolve_photo_location(filepath: str) -> Optional[str]:
+def _nominatim_search(query: str) -> Optional[tuple]:
+    """(lat, lon, place_rank) for the best Nominatim match, or None.
+    Rate-limited and cached per Nominatim's usage policy."""
+    global _geocode_last_call
+    key = query.strip().lower()
+    if not key:
+        return None
+    with _geocode_lock:
+        if key in _forward_geocode_cache:
+            return _forward_geocode_cache[key]
+        wait = _GEOCODE_MIN_INTERVAL - (time.monotonic() - _geocode_last_call)
+        if wait > 0:
+            time.sleep(wait)
+        result = None
+        try:
+            resp = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "jsonv2",
+                        "limit": 1, "accept-language": "en"},
+                timeout=10,
+                headers={"User-Agent": "PhotoScribe/1.0 (photo metadata tool)"}
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if data:
+                result = (float(data[0]["lat"]), float(data[0]["lon"]),
+                          int(data[0].get("place_rank", 30)))
+        except Exception:
+            pass
+        _geocode_last_call = time.monotonic()
+        _forward_geocode_cache[key] = result
+        return result
+
+
+# Nominatim place_rank 16 is a town or city; anything lower is a region,
+# state or country, too broad to pin on a photo.
+_MIN_FALLBACK_RANK = 16
+
+
+def forward_geocode(place_name: str) -> Optional[tuple]:
+    """(lat, lon) for a place name, or None."""
+    hit = _nominatim_search(place_name)
+    return (hit[0], hit[1]) if hit else None
+
+
+def forward_geocode_with_fallback(place_name: str) -> tuple:
+    """((lat, lon), matched_text) or (None, "").
+
+    Tries the full text first. Places people type often have names
+    OpenStreetMap doesn't know ("Shoalhaven River Estuary, Shoalhaven
+    Heads"), so it then drops leading comma-separated parts one at a time
+    ("Shoalhaven Heads"), accepting only town-sized or smaller matches.
+    """
+    parts = [x.strip() for x in place_name.split(",") if x.strip()]
+    if not parts:
+        return None, ""
+    full = ", ".join(parts)
+    hit = _nominatim_search(full)
+    if hit:
+        return (hit[0], hit[1]), full
+    for i in range(1, len(parts)):
+        tail = ", ".join(parts[i:])
+        hit = _nominatim_search(tail)
+        if hit and hit[2] >= _MIN_FALLBACK_RANK:
+            return (hit[0], hit[1]), tail
+    return None, ""
+
+
+def resolve_photo_location(filepath: str,
+                           fallback_coords: Optional[tuple] = None) -> Optional[str]:
     """The place this one photo was taken, or None.
 
     Prefers the place name a cataloguer (e.g. Lightroom) already resolved into
@@ -439,7 +510,7 @@ def resolve_photo_location(filepath: str) -> Optional[str]:
     place = read_location_fields(filepath)
     if place:
         return place
-    coords = read_gps_coordinates(filepath)
+    coords = read_gps_coordinates(filepath) or fallback_coords
     if coords:
         return reverse_geocode(coords[0], coords[1])
     return None
@@ -454,6 +525,140 @@ def resolve_photo_date(filepath: str) -> Optional[str]:
     """
     return read_exif_date(filepath, with_time=True)
 
+
+# ─────────────────────────────────────────────────────────
+# GPX track matching
+# ─────────────────────────────────────────────────────────
+
+# Interpolate between two track points only if they are this close in time;
+# a longer gap means the logger lost signal or was switched off.
+GPX_MAX_INTERP_GAP = 600
+# Otherwise accept the nearest point if it is within this many seconds.
+GPX_SNAP_TOLERANCE = 120
+
+
+def _parse_gpx_time(text: str) -> float:
+    s = text.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    # fromisoformat accepts at most six fractional digits
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s)
+    dt = _datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)  # the GPX spec says UTC
+    return dt.timestamp()
+
+
+def parse_gpx(path: str) -> list:
+    """Track points from a GPX file as [(epoch_seconds, lat, lon)], sorted.
+    Points without a timestamp are useless for matching and are dropped."""
+    import xml.etree.ElementTree as ET
+    points = []
+    for el in ET.parse(path).getroot().iter():
+        if el.tag.rsplit("}", 1)[-1] != "trkpt":
+            continue
+        stamp = next((c.text for c in el
+                      if c.tag.rsplit("}", 1)[-1] == "time" and c.text), None)
+        if not stamp:
+            continue
+        try:
+            points.append((_parse_gpx_time(stamp),
+                           float(el.get("lat")), float(el.get("lon"))))
+        except (TypeError, ValueError):
+            continue
+    points.sort()
+    return points
+
+
+def match_track(points: list, t: float) -> Optional[tuple]:
+    """(lat, lon) on the track at time t, or None if t falls outside it."""
+    if not points:
+        return None
+    i = bisect.bisect_left(points, (t,))
+    before = points[i - 1] if i > 0 else None
+    after = points[i] if i < len(points) else None
+    if after and after[0] == t:
+        return after[1], after[2]
+    if before and after and after[0] - before[0] <= GPX_MAX_INTERP_GAP:
+        f = (t - before[0]) / (after[0] - before[0])
+        return (before[1] + (after[1] - before[1]) * f,
+                before[2] + (after[2] - before[2]) * f)
+    near = min((q for q in (before, after) if q), key=lambda q: abs(q[0] - t))
+    if abs(near[0] - t) <= GPX_SNAP_TOLERANCE:
+        return near[1], near[2]
+    return None
+
+
+def photo_epoch(dto: str, file_offset: str = "",
+                utc_offset_hours: Optional[float] = None) -> Optional[float]:
+    """Seconds since the epoch for a camera DateTimeOriginal.
+
+    Cameras record local clock time with no zone. The zone comes from, in
+    order: the camera-clock setting the user chose (it has to win, because
+    the usual problem is a camera left on home time while travelling, and
+    then the file's own offset is wrong too), the file's OffsetTimeOriginal,
+    and finally this computer's zone on that date.
+    """
+    m = re.match(r"(\d{4}):(\d{2}):(\d{2}) (\d{2}):(\d{2}):(\d{2})", dto or "")
+    if not m:
+        return None
+    y, mo, d, h, mi, sec = map(int, m.groups())
+    if not (y and mo and d):
+        return None  # clock never set; Linux mktime() would accept it
+    hours = utc_offset_hours
+    if hours is None and file_offset:
+        om = re.match(r"([+-])(\d{2}):(\d{2})", file_offset)
+        if om:
+            hours = int(om.group(2)) + int(om.group(3)) / 60
+            if om.group(1) == "-":
+                hours = -hours
+    try:
+        if hours is not None:
+            tz = timezone(timedelta(hours=hours))
+            return _datetime(y, mo, d, h, mi, sec, tzinfo=tz).timestamp()
+        return time.mktime((y, mo, d, h, mi, sec, 0, 0, -1))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def read_capture_times(filepaths: list) -> dict:
+    """{path_key: (DateTimeOriginal, OffsetTimeOriginal)} for many files,
+    in as few ExifTool calls as possible."""
+    exiftool = MetadataWriter.find_exiftool()
+    if not exiftool:
+        return {}
+    out = {}
+    for start in range(0, len(filepaths), 200):
+        chunk = filepaths[start:start + 200]
+        try:
+            r = _run([exiftool, "-j", "-DateTimeOriginal",
+                      "-OffsetTimeOriginal", *chunk],
+                     capture_output=True, text=True, timeout=120)
+            # A non-zero exit can still carry rows for the files that worked
+            for row in json.loads(r.stdout or "[]"):
+                out[_path_key(row.get("SourceFile", ""))] = (
+                    str(row.get("DateTimeOriginal", "")),
+                    str(row.get("OffsetTimeOriginal", "")))
+        except Exception:
+            continue
+    return out
+
+
+# Camera clock zones offered in the GPX row, as hours from UTC.
+GPX_UTC_OFFSETS = sorted(set(
+    [float(h) for h in range(-12, 15)]
+    + [-9.5, -3.5, 3.5, 4.5, 5.5, 5.75, 6.5, 8.75, 9.5, 10.5, 12.75, 13.75]))
+
+
+def _fmt_utc_offset(hours: float) -> str:
+    sign = "+" if hours >= 0 else "-"
+    total = round(abs(hours) * 60)
+    return f"UTC{sign}{total // 60:02d}:{total % 60:02d}"
+
 # ─────────────────────────────────────────────────────────
 # Data structures
 # ─────────────────────────────────────────────────────────
@@ -463,11 +668,28 @@ class PhotoMetadata:
     title: str = ""
     caption: str = ""
     keywords: list = field(default_factory=list)
-    # When "skip if already present" is on and the file already had a
+    # When set to keep what's on file and the file already had a
     # title/caption, we show (and keep) the existing value rather than the
     # AI's — these flags let the UI mark it as "kept".
     title_kept: bool = False
     caption_kept: bool = False
+    # What was on file before we wrote, and the text we last wrote. If the
+    # file still holds what we wrote, a second write starts again from the
+    # original instead of adding to our own text.
+    title_base: str = ""
+    title_written: str = ""
+    caption_base: str = ""
+    caption_written: str = ""
+    # Ready-to-post text for social platforms, keyed by POST_TARGETS id. Shown
+    # in Results with a copy button; never written into the photo.
+    posts: dict = field(default_factory=dict)
+    # Fields left out of generation (the Generate: title/caption/keywords
+    # options). While such a field is empty, writing leaves whatever the file
+    # already has rather than blanking it.
+    skipped_fields: list = field(default_factory=list)
+
+    def leaves_alone(self, name):
+        return name in self.skipped_fields and not getattr(self, name)
 
 @dataclass
 class PhotoItem:
@@ -477,6 +699,151 @@ class PhotoItem:
     metadata: Optional[PhotoMetadata] = None
     status: str = "pending"  # pending, processing, done, error
     error_msg: str = ""
+    gpx_coords: Optional[tuple] = None  # (lat, lon) matched from a GPX track
+
+
+# ─────────────────────────────────────────────────────────
+# Existing titles and captions
+# ─────────────────────────────────────────────────────────
+
+# What to do when a file already has a title (or caption).
+TEXT_MODES = [
+    ("replace", "Replace"),
+    ("keep", "Keep existing"),
+    ("add", "Add to existing"),
+]
+TEXT_JOIN = {"title": " – ", "caption": " "}
+
+# Text cameras put in EXIF ImageDescription by themselves. Not a caption.
+CAMERA_DESCRIPTION_RE = re.compile(
+    r"((olympus|konica minolta|minolta|pentax|samsung|kodak|sony) )?"
+    r"digital (still )?camera"
+    r"|samsung camera pictures|sony dsc"
+    r"|exif[_ ]jpeg([_ ]picture)?|dcf 1\.0|default"
+    r"|dcim[\\/]\S+|dji_\d+(\.\w+)?",
+    re.IGNORECASE)
+
+
+def same_text(a, b):
+    """Equal apart from whitespace."""
+    return " ".join(str(a).split()) == " ".join(str(b).split())
+
+
+def original_text(name, metadata, existing):
+    """The title or caption on file before PhotoScribe wrote to it."""
+    written = getattr(metadata, name + "_written")
+    if written and same_text(existing, written):
+        return getattr(metadata, name + "_base")
+    return existing
+
+
+def text_to_write(name, metadata, existing, mode):
+    """The title or caption to put in the file, or None to leave it alone."""
+    text = getattr(metadata, name)
+    if metadata.leaves_alone(name):
+        return None
+    base = original_text(name, metadata, existing)
+    if mode == "keep" and base:
+        return None
+    if mode == "add" and base:
+        if not text.strip() or same_text(base, text):
+            text = base
+        else:
+            text = base + TEXT_JOIN[name] + text
+    setattr(metadata, name + "_base", base)
+    setattr(metadata, name + "_written", text)
+    return text
+
+
+# ─────────────────────────────────────────────────────────
+# Output styles
+# ─────────────────────────────────────────────────────────
+
+# How the caption written INTO the photo is styled. That field is read by
+# Lightroom, Flickr, WordPress and the stock agencies, so these change the
+# title, caption and keywords themselves. "catalogue" is the long-standing
+# default and adds nothing to the prompt.
+FILE_STYLES = [
+    ("catalogue", "Catalogue (factual, searchable)", ""),
+    ("stock", "Stock (Adobe Stock, Shutterstock, Alamy)",
+     "This metadata is for stock photography agencies such as Adobe Stock, "
+     "Shutterstock and Alamy, whose buyers find photos by searching. "
+     "Title: a plain, literal statement of what the photo shows, up to about "
+     "ten words, with no artistic or poetic phrasing. "
+     "Caption: one or two factual sentences describing the subject, the "
+     "setting and any action, worded the way a buyer would search for it. "
+     "Keywords: give 25 to 45 keywords, overriding any smaller number asked "
+     "for above, ordered most important first: the main subject, then the "
+     "setting and location, then concepts, mood and uses. Use no brand names, "
+     "logos or trademarks, and no subjective praise such as 'stunning' or "
+     "'beautiful'. If the photo shows identifiable people, recognisable "
+     "brands or a news event it can only be licensed as editorial; in that "
+     "case begin the caption with the place and date in the form "
+     "'[Town], [Region], [Country] - [day month year]: ' and then the factual "
+     "description, using only a place and date that were provided to you."),
+    ("flickr", "Flickr (read from the file on upload)",
+     "This metadata will be uploaded to Flickr, which reads the title, "
+     "caption and keywords straight from the file. Title: evocative but "
+     "accurate, up to about eight words. Caption: two to four sentences, "
+     "warmer and more descriptive than a catalogue entry (the scene, the "
+     "light, the mood), as you would write under a photo in a gallery. "
+     "Keywords become Flickr tags: give 15 to 25, including any place names "
+     "at several levels (town, region, country) as separate tags."),
+]
+FILE_STYLE_IDS = [sid for sid, _, _ in FILE_STYLES]
+
+# Extra, ready-to-paste text generated alongside the metadata. These platforms
+# strip embedded metadata on upload, so writing this into the photo would do
+# nothing for them and leave hashtags in the catalogue for good. They live in
+# PhotoMetadata.posts and are shown in Results with a copy button instead.
+# (id, label, character limit or None, instructions)
+POST_TARGETS = [
+    ("instagram", "Instagram", 2200,
+     "an Instagram caption: open with a short line that makes someone stop "
+     "scrolling, follow it with two or three conversational sentences about "
+     "the photo, then a blank line and 3 to 5 relevant hashtags built from "
+     "the subject and the place."),
+    ("facebook", "Facebook", None,
+     "a Facebook post: two to four warm, story-led sentences about the "
+     "photo, natural rather than promotional, with no more than two "
+     "hashtags. It may end with a light question that invites comments."),
+    ("threads_bluesky", "Threads / Bluesky", 300,
+     "a Threads or Bluesky post: one or two short, punchy sentences, 280 "
+     "characters or fewer in total including any hashtags, with no more "
+     "than two hashtags."),
+    ("mastodon", "Mastodon", 500,
+     "a Mastodon post: one to three sentences, then 2 to 4 hashtags written "
+     "in CamelCase (#GoldenHour rather than #goldenhour) so screen readers "
+     "can say them. 450 characters or fewer in total."),
+    ("alt_text", "Alt text", 150,
+     "alt text for screen readers: a plain, literal description of what is "
+     "visible, 125 characters or fewer, with no hashtags and no opinions, "
+     "and not starting with 'Image of' or 'Photo of'."),
+]
+POST_TARGET_IDS = [pid for pid, _, _, _ in POST_TARGETS]
+POST_TARGET_LABELS = {pid: label for pid, label, _, _ in POST_TARGETS}
+POST_TARGET_LIMITS = {pid: limit for pid, _, limit, _ in POST_TARGETS}
+
+def load_prompt_skills(skills_dir="prompt_skills", log=None):
+    """Load prompt fragments from the .txt files in the skills directory,
+    searching recursively. Keyed by file name without its extension."""
+    log = log or (lambda msg: None)
+    skills = {}
+    skills_path = _get_resource_path(skills_dir)
+    if not os.path.isdir(skills_path):
+        log(f"Prompt skills directory not found: {skills_path}")
+        return skills
+    for root, _, files in os.walk(skills_path):
+        for filename in sorted(files):
+            if not filename.endswith(".txt"):
+                continue
+            key = re.sub(r'^\d+_', '', os.path.splitext(filename)[0])  # legacy names
+            try:
+                with open(os.path.join(root, filename), encoding="utf-8") as f:
+                    skills[key] = f.read()
+            except Exception as e:
+                log(f"Could not load prompt skill '{filename}': {e}")
+    return skills
 
 
 # ─────────────────────────────────────────────────────────
@@ -497,13 +864,28 @@ class OllamaWorker(QThread):
     # How many of those hints to show at all — no point pasting in forty.
     _MAX_TAG_HINTS = 12
 
+    # Below this many tokens a second (averaged over the whole request), the
+    # model is almost certainly too big for the memory it has and is being
+    # read back from disk as it runs. Measured on an M2 Max with 32GB: Gemma 4
+    # 12B ran at 33 tok/s; a 27B and a 26B-A4B that didn't fit ran at 3-6.
+    _SLOW_TOKENS_PER_SEC = 8.0
+    # Needs a reasonably long answer to judge, or start-up time dominates.
+    _SLOW_MIN_TOKENS = 60
+    # Warn once per session, not once per photo.
+    _slow_warned = False
+
     def __init__(self, photos, model, prompt, context, ollama_url,
                  api_key=None, keywords_list=None, backend="ollama",
                  max_tokens=2048, describe_people=True, use_face_tags=True,
-                 timeout=180, image_size=1024, skip_existing=False,
-                 prompt_skills=None, gps_lookup=False,
-                 has_manual_location=False, exif_date=False,
-                 has_manual_date=False) :
+                 timeout=180, image_size=1024, prompt_skills=None,
+                 generate_title=True, generate_caption=True,
+                 generate_keywords=True, title_mode="replace",
+                 caption_mode="replace", use_sidecar=False, adobe_naming=False,
+                 gps_lookup=False, has_manual_location=False,
+                 gps_overwrite=False,
+                 exif_date=False, has_manual_date=False,
+                 file_style="catalogue", post_targets=None, first_person=False,
+                 posts_only=False, skip_complete=False, force_paths=None):
         super().__init__()
         self.photos = photos
         self.model = model
@@ -518,24 +900,43 @@ class OllamaWorker(QThread):
         self.use_face_tags = use_face_tags
         self.timeout = timeout
         self.image_size = image_size
-        self.skip_existing = skip_existing
-        self.prompt_skills = prompt_skills or {}
+        self.prompt_skills = (load_prompt_skills() if prompt_skills is None
+                              else prompt_skills)
+        self.title_mode = title_mode
+        self.caption_mode = caption_mode
+        self.use_sidecar = use_sidecar
+        self.adobe_naming = adobe_naming
         # Location is resolved per photo at generation time (not once at load),
         # so ticking the option or re-running Regenerate takes effect, and a
         # folder spanning several places tags each photo with its own.
         # A location typed into the context fields overrides all of that.
         self.gps_lookup = gps_lookup
         self.has_manual_location = has_manual_location
+        # Let a photo's own GPS/place name win over the typed location.
+        self.gps_overwrite = gps_overwrite
         # The capture date is resolved per photo for the same reason, so a
         # folder spanning a whole day doesn't get the first frame's timestamp
         # stamped on every shot in it.
         self.exif_date = exif_date
         self.has_manual_date = has_manual_date
+        # What the file caption is for, and which posts to write alongside it.
+        self.file_style = file_style if file_style in FILE_STYLE_IDS else "catalogue"
+        wanted = set(post_targets or [])
+        self.post_targets = [pid for pid in POST_TARGET_IDS if pid in wanted]
+        self.first_person = first_person
+        # Write posts for photos that already have their metadata, without
+        # regenerating the title, caption or keywords (Results → Write posts).
+        self.posts_only = posts_only and bool(self.post_targets)
+        # Leave out photos that already have a title, caption and keywords, so
+        # a folder can be run again for its new or failed photos. Photos the
+        # user asked to regenerate are never left out.
+        self.skip_complete = skip_complete and not self.posts_only
+        self.force_paths = set(force_paths or [])
+        self._last_rate = None
         self._logged_no_location = False
         self.generate_title = generate_title
         self.generate_caption = generate_caption
         self.generate_keywords = generate_keywords
-        self.generate_persons = generate_persons
         self._cancelled = False
         self.batch_total_time = 0.0
         self.batch_processed = 0
@@ -543,6 +944,29 @@ class OllamaWorker(QThread):
 
     def cancel(self):
         self._cancelled = True
+
+    def _apply_existing_text(self, photo, meta):
+        """When keeping, the existing title/caption is what stays on the file,
+        so show that (marked "kept") in Results, not the AI's discarded one.
+        (We still generate, because keywords are always produced.) When
+        adding, note what the new text will be added to."""
+        modes = {"title": self.title_mode, "caption": self.caption_mode}
+        if set(modes.values()) == {"replace"}:
+            return
+        on_file = MetadataWriter.read_existing_text(
+            photo.filepath, self.use_sidecar, self.adobe_naming)
+        for name, existing in zip(("title", "caption"), on_file):
+            if modes[name] == "keep" and existing:
+                setattr(meta, name, existing)
+                setattr(meta, name + "_kept", True)
+            elif modes[name] == "add":
+                old = photo.metadata
+                if old:
+                    # Regenerating: add to the original, not to our own text
+                    setattr(meta, name + "_written",
+                            getattr(old, name + "_written"))
+                    existing = original_text(name, old, existing)
+                setattr(meta, name + "_base", existing)
 
     def _encode_image(self, filepath):
         """Load and resize image for the model. Handles RAW files via rawpy."""
@@ -594,37 +1018,76 @@ class OllamaWorker(QThread):
         except Exception as e:
             raise RuntimeError(f"Failed to load image: {e}")
 
-    def _build_prompt(self, face_tags=None, photo=None):
-        """Construct the full prompt with context (per-photo, so it can weave in
-        any person names already tagged on that specific image), using skill files."""
-        
-        # Dynamically build the core instruction based on what to generate
-        gen_parts = []
-        if self.generate_title:
-            gen_parts.append("a concise, descriptive title (5-10 words)")
-        if self.generate_caption:
-            gen_parts.append("a detailed description of the scene (1-3 sentences)")
-        if self.generate_keywords:
-            gen_parts.append("10-20 relevant keywords for search and cataloguing, including any people present")
+    _FIELDS = ("title", "caption", "keywords")
 
-        if not gen_parts:
+    def _wanted_fields(self):
+        """The metadata fields this run asks the model for."""
+        return [f for f in self._FIELDS if getattr(self, "generate_" + f)]
+
+    def _unwanted_fields(self):
+        return [f for f in self._FIELDS if not getattr(self, "generate_" + f)]
+
+    def _field_names(self):
+        """e.g. "the title, caption and keywords", for use in the prompt."""
+        names = self._wanted_fields()
+        return "the " + " and ".join(
+            filter(None, [", ".join(names[:-1]), names[-1]]))
+
+    def _build_prompt(self, photo=None, face_tags=None):
+        """Construct the full prompt with context (per-photo, so it can weave in
+        any person names already tagged on that specific image), using the
+        fragments in prompt_skills/."""
+        wanted = self._wanted_fields()
+        if not wanted and not self.post_targets:
             return "Analyse this photograph."
-        
-        instruction = f"Analyse this photograph and generate {', '.join(gen_parts)}."
-        parts = [self.prompt.strip().replace("Analyse this photograph and generate metadata for it.", instruction)]
+
+        parts = []
+        if not self.posts_only and wanted:
+            describe = {
+                "title": "a concise, descriptive title (5-10 words)",
+                "caption": "a detailed description of the scene (1-3 sentences)",
+                "keywords": "10-20 relevant keywords for search and "
+                            "cataloguing, including any people present",
+            }
+            instruction = ("Analyse this photograph and generate "
+                           + ", ".join(describe[f] for f in wanted) + ".")
+            generic = "Analyse this photograph and generate metadata for it."
+            prompt = self.prompt.strip()
+            if generic in prompt:
+                parts.append(prompt.replace(generic, instruction))
+            else:
+                parts.append(prompt)
+                if self._unwanted_fields():
+                    parts.append(instruction)
+            if self._unwanted_fields():
+                parts.append(f"Return only {self._field_names()}, even if the "
+                             "instructions above mention anything else.")
 
         # Batch context
-        ctx = self.context.strip() if 'context' in self.prompt_skills else ""
+        ctx = self.context.strip()
+        context_at = None
         if ctx and 'context' in self.prompt_skills:
+            context_at = len(parts)
             parts.append(self.prompt_skills['context'].format(context=ctx))
 
         # Location
         photo_location = ""
-        if photo and self.gps_lookup and not self.has_manual_location:
-            photo_location = resolve_photo_location(photo.filepath) or ""
+        if photo and self.gps_lookup and (
+                self.gps_overwrite or not self.has_manual_location):
+            photo_location = resolve_photo_location(
+                photo.filepath, getattr(photo, "gpx_coords", None)) or ""
             if photo_location:
                 self.log_message.emit(
                     f"Location for {photo.filename}: {photo_location}")
+                if self.has_manual_location and context_at is not None:
+                    # The photo's own location replaces the typed one, which
+                    # always comes first in the context string.
+                    ctx = re.sub(r"^Location: .*?(; (?=(Event|Date/Time|"
+                                 r"Photographer|Additional context): )|$)",
+                                 "", ctx, flags=re.S)
+                    parts[context_at] = (
+                        self.prompt_skills['context'].format(context=ctx)
+                        if ctx else "")
                 # Phrase this as an instruction, not a permission. Stating only
                 # "taken at X" (or worse, only forbidding other places) leaves
                 # the place name in the keywords and out of the prose — the
@@ -656,12 +1119,23 @@ class OllamaWorker(QThread):
         if (ctx or photo_location or photo_date) and 'location_ground_truth' in self.prompt_skills:
             parts.append(self.prompt_skills['location_ground_truth'])
 
-        # People
-        if face_tags and 'face_tags' in self.prompt_skills:
-            if not isinstance(face_tags, list):
-                face_tags = [str(face_tags)]
-            names = ", ".join(face_tags)
-            parts.append(self.prompt_skills['face_tags'].format(names=names))
+        if self.posts_only:
+            # The metadata already exists: give it to the model so the posts
+            # stay consistent with it, and ask for nothing else.
+            meta = photo.metadata if photo is not None else None
+            if meta and (meta.title or meta.caption):
+                parts.append(
+                    "The metadata for this photo has already been written. "
+                    f'Title: "{meta.title}". Caption: "{meta.caption}". '
+                    "Keep the posts consistent with it."
+                )
+
+        # The destination of the file caption. Appended after the user's own
+        # prompt so prompt presets keep working: presets describe what is in
+        # the photo, this describes where the metadata is going.
+        style_text = dict((sid, txt) for sid, _, txt in FILE_STYLES)[self.file_style]
+        if style_text and not self.posts_only:
+            parts.append(style_text)
 
         persons = []
         if self.describe_people:
@@ -727,16 +1201,89 @@ class OllamaWorker(QThread):
                 "the keywords yourself, from what is actually in the photo."
             )
 
-        if self.keywords_list:
+        # Names from face regions, unless they were already given above.
+        if face_tags and 'face_tags' in self.prompt_skills:
+            known = {p.lower() for p in persons}
+            names = [n for n in face_tags if n.lower() not in known]
+            if names:
+                parts.append(self.prompt_skills['face_tags'].format(
+                    names=", ".join(names)))
+
+        if (self.keywords_list and self.generate_keywords
+                and not self.posts_only
+                and 'keyword_vocabulary' in self.prompt_skills):
             vocab = ", ".join(self.keywords_list[:200])
             parts.append(self.prompt_skills['keyword_vocabulary'].format(vocabulary=vocab))
 
-        # Final instructions
+        if self.post_targets:
+            instr = {pid: text for pid, _, _, text in POST_TARGETS}
+            lines = "\n".join(f'- "{pid}": {instr[pid]}' for pid in self.post_targets)
+            if self.first_person:
+                # Phrased as a requirement on EVERY post: asked more gently, a
+                # model makes one post first person and lets the rest drift
+                # into pronoun-free past tense ("The water was so still").
+                # First person invites the model to invent the photographer's
+                # life: "I stopped by today" on a 2015 photo, "one of my
+                # favourite spots". Reactions to the photo are fine; claims
+                # about when, how often, or what happened are not.
+                voice = ("Write every post except the alt text as the "
+                         "photographer sharing their own photo, in the first "
+                         "person: each of those posts must use 'I', 'my' or "
+                         "'me' at least once, in your own words and different "
+                         "in each post. Use the first person only for "
+                         "reactions to the photo, such as what you like about "
+                         "its light, colour or composition. Never narrate what "
+                         "you did, so no 'I was standing', 'I found', 'I "
+                         "stopped', 'I waited' or 'I took this from'. Don't "
+                         "say when it was taken relative to now ('today', "
+                         "'this evening'), don't claim you were alone, and "
+                         "don't claim it's a favourite or regular spot. The "
+                         "alt text stays neutral.")
+            else:
+                voice = ("Write the posts in a neutral voice, without 'I' or "
+                         "'we'.")
+            intro = ("Write the following ready-to-post text for sharing this "
+                     "photo" if self.posts_only else
+                     f"As well as {self._field_names()}, write the "
+                     "following ready-to-post text for sharing this photo"
+                     if self._wanted_fields() else
+                     "Write the following ready-to-post text for sharing this "
+                     "photo")
+            parts.append(
+                intro + ', returned in a "posts" object under the key shown:\n'
+                + lines + "\n"
+                + voice + " The posts are separate from the metadata: never put "
+                "hashtags or emoji in the title, caption or keywords. Where a "
+                "location is given above, use it in the posts too. Do not "
+                "invent anything that isn't shown or given, such as how long "
+                "something took, what happened before or after, or anything "
+                "about the photographer's experience."
+            )
+
+        # Final instructions. Anti-confabulation: small vision models will
+        # happily invent a plausible-but-wrong proper noun to fill a gap, so
+        # they may only name specifics given above or legible in the image.
         if 'anti_confabulation' in self.prompt_skills:
             parts.append(self.prompt_skills['anti_confabulation'])
 
+        posts_fmt = ('"posts": {'
+                     + ", ".join(f'"{pid}": "..."' for pid in self.post_targets)
+                     + "}")
+        if self.posts_only:
+            fmt = "{" + posts_fmt + "}"
+        else:
+            examples = {
+                "title": '"title": "Short descriptive title"',
+                "caption": '"caption": "Detailed description of the image in 1-3 sentences"',
+                "keywords": '"keywords": ["keyword1", "keyword2", "keyword3"]',
+            }
+            items = [examples[name] for name in self._wanted_fields()]
+            if self.post_targets:
+                items.append(posts_fmt)
+            fmt = "{" + ", ".join(items) + "}"
         if 'output_format' in self.prompt_skills:
-            parts.append(self.prompt_skills['output_format'])
+            parts.append(
+                self.prompt_skills['output_format'].replace("{format}", fmt))
 
         return "\n\n".join(p.strip() for p in parts if p.strip())
 
@@ -752,8 +1299,7 @@ class OllamaWorker(QThread):
         """
         canon = {v.strip().lower(): v.strip()
                  for v in self.keywords_list if v and v.strip()}
-        all_kws = (extra_keywords or []) + raw
-        out, seen = [], set() #
+        out, seen = [], set()
         for kw in raw:
             # A model may return a numeric keyword (e.g. a year) as a JSON
             # number — coerce to str so .strip()/.lower() are safe.
@@ -883,36 +1429,76 @@ class OllamaWorker(QThread):
         return fallback
 
     # JSON schema for structured output (LM Studio / OpenAI json_schema mode).
-    def _get_json_schema(self):
-        """Dynamically generate the JSON schema based on what needs to be generated."""
-        properties = {}
-        required = []
-        if self.generate_title:
-            properties["title"] = {"type": "string"}
-            required.append("title")
-        if self.generate_caption:
-            properties["caption"] = {"type": "string"}
-            required.append("caption")
-        if self.generate_keywords:
-            properties["keywords"] = {"type": "array", "items": {"type": "string"}}
-            required.append("keywords")
-
-        return {
-            "name": "photo_metadata",
-            "strict": True,
-            "schema": {
-                "type": "object",
-                "properties": properties,
-                "required": required,
+    # Grammar-constrains decoding so the model can only emit this shape — this
+    # is what stops smaller models "thinking out loud" in prose instead of
+    # returning JSON. The tolerant parser stays as a secondary safety net.
+    _JSON_SCHEMA = {
+        "name": "photo_metadata",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string"},
+                "caption": {"type": "string"},
+                "keywords": {"type": "array", "items": {"type": "string"}},
             },
-        }
+            "required": ["title", "caption", "keywords"],
+        },
+    }
+
+    def _check_speed(self):
+        """Log a one-off warning when generation is crawling. That almost
+        always means the model doesn't fit in memory, which is otherwise
+        invisible: nothing errors, it just takes a minute per photo."""
+        if OllamaWorker._slow_warned or not self._last_rate:
+            return
+        tokens, secs = self._last_rate
+        if tokens < self._SLOW_MIN_TOKENS or secs <= 0:
+            return
+        rate = tokens / secs
+        if rate >= self._SLOW_TOKENS_PER_SEC:
+            return
+        OllamaWorker._slow_warned = True
+        self.log_message.emit(
+            f"Slow generation: {rate:.1f} tokens a second. That usually means "
+            f"the model ({self.model}) is too large for the memory available, "
+            "so parts of it are read back from disk as it runs. A smaller model "
+            "will be several times faster; Recommend Model suggests one that "
+            "fits this computer."
+        )
+
+    def _request_kwargs(self):
+        """Timeout, plus the API key header when there is a key."""
+        kwargs = {"timeout": self.timeout}
+        if self.api_key:
+            kwargs["headers"] = {"Authorization": f"Bearer {self.api_key}"}
+        return kwargs
+
+    def _schema(self):
+        """The structured-output schema for this run. Identical to the base
+        schema unless fields were switched off or posts were asked for, so the
+        default path is unchanged; with posts, each requested platform becomes
+        a required string."""
+        wanted = [] if self.posts_only else self._wanted_fields()
+        if not self.post_targets and len(wanted) == len(self._FIELDS):
+            return self._JSON_SCHEMA
+        import copy
+        sch = copy.deepcopy(self._JSON_SCHEMA)
+        base = sch["schema"]["properties"]
+        props = {name: base[name] for name in wanted}
+        if self.post_targets:
+            props["posts"] = {
+                "type": "object",
+                "properties": {pid: {"type": "string"} for pid in self.post_targets},
+                "required": list(self.post_targets),
+            }
+        sch["schema"]["properties"] = props
+        sch["schema"]["required"] = list(props)
+        return sch
 
     def _call_ollama(self, img_b64, full_prompt):
         """Ollama /api/chat format."""
-        headers = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
+        kwargs = self._request_kwargs()
         payload = {
             "model": self.model,
             "messages": [
@@ -929,7 +1515,7 @@ class OllamaWorker(QThread):
             "stream": False,
             # Constrain output to our schema (Ollama structured outputs). Stops
             # the model returning a prose/bulleted plan instead of JSON.
-            "format": self._get_json_schema()["schema"],
+            "format": self._schema()["schema"],
             "options": {
                 "temperature": 0.3,
                 "num_predict": self.max_tokens,
@@ -939,21 +1525,28 @@ class OllamaWorker(QThread):
             # reasoning pass before it writes any JSON.
             "think": False,
         }
-        resp = requests.post(
-            f"{self.ollama_url}/api/chat",
-            json=payload,
-            headers=headers,
-            timeout=self.timeout
-        )
+        url = f"{self.ollama_url}/api/chat"
+        started = time.monotonic()
+        resp = requests.post(url, json=payload, **kwargs)
+        # Fall back gracefully if the server rejects the schema in `format`
+        # (older Ollama): retry with plain "json", then with no constraint.
+        if resp.status_code >= 400:
+            payload["format"] = "json"
+            resp = requests.post(url, json=payload, **kwargs)
+            if resp.status_code >= 400:
+                payload.pop("format", None)
+                resp = requests.post(url, json=payload, **kwargs)
         resp.raise_for_status()
-        return resp.json().get("message", {}).get("content", "")
+        body = resp.json()
+        # Ollama reports generation time itself; fall back to wall time.
+        tokens = body.get("eval_count") or 0
+        secs = (body.get("eval_duration") or 0) / 1e9 or (time.monotonic() - started)
+        self._last_rate = (tokens, secs)
+        return body.get("message", {}).get("content", "")
 
     def _call_openai(self, img_b64, full_prompt):
         """LM Studio / OpenAI-compatible chat format with vision."""
-        headers = {}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-
+        kwargs = self._request_kwargs()
         payload = {
             "model": self.model,
             "messages": [
@@ -986,19 +1579,24 @@ class OllamaWorker(QThread):
             # this schema, so it can't return a prose/bulleted plan. (LM Studio
             # wants json_schema, not the OpenAI json_object type.)
             "response_format": {
-                "type": "json_schema", "json_schema": self._get_json_schema(),
+                "type": "json_schema",
+                "json_schema": self._schema(),
             },
         }
         url = f"{self.ollama_url}/v1/chat/completions"
-        resp = requests.post(url, json=payload, timeout=180)
+        started = time.monotonic()
+        resp = requests.post(url, json=payload, **kwargs)
         # Drop optional params one at a time if the backend rejects them, so an
         # older or stricter server still works rather than failing outright.
         for param in ("reasoning_effort", "response_format"):
             if resp.status_code == 400 and param in resp.text and param in payload:
                 payload.pop(param, None)
-                resp = requests.post(url, json=payload, timeout=180)
+                resp = requests.post(url, json=payload, **kwargs)
         resp.raise_for_status()
         body = resp.json()
+        # The OpenAI endpoint has no timing, so rate over the whole request.
+        self._last_rate = (((body.get("usage") or {}).get("completion_tokens") or 0),
+                           time.monotonic() - started)
         choice = (body.get("choices") or [{}])[0]
         msg = choice.get("message", {}) or {}
         content = (msg.get("content") or "").strip()
@@ -1021,10 +1619,29 @@ class OllamaWorker(QThread):
         else: # openai or openai_api
             call_fn = self._call_openai
 
-        # Build list of pending photo indices
+        # Build list of pending photo indices. Writing posts on demand runs on
+        # photos that are already done — that's the point of it.
         pending = [(i, photo) for i, photo in enumerate(self.photos)
-                   if photo.status != "done"]
-        if not pending:
+                   if self.posts_only or photo.status != "done"]
+        if pending and self.skip_complete:
+            self.log_message.emit(
+                "Checking for photos that already have a title, caption "
+                "and keywords...")
+            complete = MetadataWriter.find_complete(
+                [p.filepath for _, p in pending
+                 if p.filepath not in self.force_paths],
+                self.use_sidecar, self.adobe_naming)
+            if complete:
+                for i, photo in pending:
+                    if photo.filepath in complete:
+                        self.progress.emit(i, "skipped")
+                pending = [(i, p) for i, p in pending
+                           if p.filepath not in complete]
+                self.log_message.emit(
+                    f"Skipped {len(complete)} photo"
+                    f"{'s' if len(complete) != 1 else ''} that already "
+                    "had a title, caption and keywords")
+        if not pending or self._cancelled:
             self.finished_all.emit()
             return
 
@@ -1119,15 +1736,37 @@ class OllamaWorker(QThread):
                             self.log_message.emit(f"Raw response was: {snippet}")
                             continue
 
-                        meta = PhotoMetadata(
-                            title=str(data.get("title") or "").strip(),
-                            caption=str(data.get("caption") or "").strip(),
-                            keywords=self._clean_keywords(
-                                data.get("keywords") or [],
-                                extra_keywords=MetadataWriter.read_face_tags(photo.filepath)
-                                if self.use_face_tags else []
+                        posts = {}
+                        raw_posts = data.get("posts")
+                        if isinstance(raw_posts, dict):
+                            for pid in self.post_targets:
+                                val = raw_posts.get(pid)
+                                if val is not None and str(val).strip():
+                                    posts[pid] = str(val).strip()
+                        if self.posts_only and not posts:
+                            last_reason = "the response had no posts in it"
+                            continue
+                        missing = [POST_TARGET_LABELS[pid] for pid in self.post_targets
+                                   if pid not in posts]
+                        if missing:
+                            self.log_message.emit(
+                                f"No post returned for: {', '.join(missing)}")
+                        if self.posts_only:
+                            meta = PhotoMetadata(posts=posts)
+                        else:
+                            meta = PhotoMetadata(
+                                title=str(data.get("title") or "").strip()
+                                if self.generate_title else "",
+                                caption=str(data.get("caption") or "").strip()
+                                if self.generate_caption else "",
+                                keywords=self._clean_keywords(
+                                    data.get("keywords") or [],
+                                    extra_keywords=face_tags)
+                                if self.generate_keywords else [],
+                                posts=posts,
+                                skipped_fields=self._unwanted_fields(),
                             )
-                        )
+                        self._check_speed()
                         break
 
                     if meta is None:
@@ -1136,19 +1775,8 @@ class OllamaWorker(QThread):
                             f"Try a different model, or increase Keyword density."
                         )
 
-                    # When "skip if already present" is on, the existing
-                    # title/caption is what actually gets written — so show that
-                    # (marked "kept") in Results, not the AI's discarded one.
-                    # (We still generate, because keywords are always produced.)
-                    if self.skip_existing:
-                        e_title, e_caption, _ = \
-                            MetadataWriter.read_existing_metadata(photo.filepath)
-                        if e_title:
-                            meta.title = e_title
-                            meta.title_kept = True
-                        if e_caption:
-                            meta.caption = e_caption
-                            meta.caption_kept = True
+                    if not self.posts_only:
+                        self._apply_existing_text(photo, meta)
 
                     elapsed = time.monotonic() - photo_start
                     per_photo_times.append(elapsed)
@@ -1272,47 +1900,159 @@ class MetadataWriter:
                 if k is not None and str(k).strip()]
 
     @staticmethod
-    def read_existing_metadata(filepath):
+    def read_existing_metadata(filepath, strict=False):
         """Read existing title, caption, keywords across IPTC, XMP and EXIF.
 
         Checking all carriers (not just IPTC) means the skip/append logic works
         regardless of where the existing tool stored them — e.g. Photo Mechanic
         and Lightroom often write the caption to XMP dc:description, not just
         IPTC:Caption-Abstract.
+
+        strict raises if the file can't be read, so a write that must preserve
+        existing text never mistakes a failed read for an empty field.
         """
         try:
             exiftool = MetadataWriter.find_exiftool() or "exiftool"
             result = _run(
-                [exiftool, "-j",
-                 "-IPTC:ObjectName", "-XMP:Title",
-                 "-IPTC:Caption-Abstract", "-XMP:Description", "-EXIF:ImageDescription",
-                 "-IPTC:Keywords", "-XMP:Subject",
-                 filepath],
+                [exiftool, "-j", *MetadataWriter._READ_TAGS, filepath],
                 capture_output=True, text=True, timeout=15
             )
             if result.returncode == 0:
-                data = json.loads(result.stdout)
+                # Numbers stay as text: an ID like 2024.10 isn't 2024.1
+                data = json.loads(result.stdout, parse_int=str, parse_float=str)
                 if data:
-                    entry = data[0]
-                    title = entry.get("ObjectName") or entry.get("Title") or ""
-                    caption = (entry.get("Caption-Abstract")
-                               or entry.get("Description")
-                               or entry.get("ImageDescription") or "")
-                    keywords = entry.get("Keywords")
-                    if not keywords:
-                        keywords = entry.get("Subject") or []
-                    # ExifTool -j returns a purely-numeric keyword (e.g. a year
-                    # like 2025) as a JSON number, and a single value isn't a
-                    # list. Normalise to a list of non-empty strings so callers
-                    # can safely call .lower()/.strip() on every element.
-                    if not isinstance(keywords, list):
-                        keywords = [keywords]
-                    keywords = [str(k).strip() for k in keywords
-                                if k is not None and str(k).strip()]
-                    return str(title), str(caption), keywords
-        except Exception:
-            pass
+                    return MetadataWriter._parse_entry(data[0])
+            elif strict:
+                raise RuntimeError(result.stderr or "ExifTool failed")
+        except Exception as e:
+            if strict:
+                raise RuntimeError(f"couldn't read existing metadata: {e}")
         return "", "", []
+
+    _READ_TAGS = ["-IPTC:ObjectName", "-XMP:Title",
+                  "-IPTC:Caption-Abstract", "-XMP:Description",
+                  "-EXIF:ImageDescription", "-IPTC:Keywords", "-XMP:Subject"]
+
+    @staticmethod
+    def _parse_entry(entry):
+        """(title, caption, keywords) from one ExifTool -j entry."""
+        title = MetadataWriter._first_text(entry, ("ObjectName", "Title"))
+        caption = MetadataWriter._first_text(
+            entry, ("Caption-Abstract", "Description", "ImageDescription"),
+            title=title)
+        keywords = entry.get("Keywords")
+        if not keywords:
+            keywords = entry.get("Subject") or []
+        # ExifTool -j returns a purely-numeric keyword (e.g. a year like 2025)
+        # as a JSON number, and a single value isn't a list. Normalise to a
+        # list of non-empty strings so callers can safely call .lower()/.strip()
+        # on every element.
+        if not isinstance(keywords, list):
+            keywords = [keywords]
+        keywords = [str(k).strip() for k in keywords
+                    if k is not None and str(k).strip()]
+        return title, caption, keywords
+
+    @staticmethod
+    def find_complete(filepaths, use_sidecar=False, adobe_naming=False,
+                      chunk=50):
+        """The files that already have a title, a caption and keywords, read
+        the way a write would find them (a RAW's sidecar first, then the RAW).
+        Camera text in the caption field doesn't count. Reads many files per
+        ExifTool call, because a folder can hold thousands."""
+        key = lambda f: os.path.normcase(os.path.abspath(str(f)))
+        sources = {}  # photo -> files to read, most important first
+        for fp in filepaths:
+            files = []
+            if use_sidecar and Path(fp).suffix.lower() in RAW_EXTENSIONS:
+                xmp_path = MetadataWriter._sidecar_path(fp, adobe_naming)
+                if xmp_path.exists():
+                    files.append(str(xmp_path))
+            files.append(str(fp))
+            sources[fp] = files
+        wanted = [f for files in sources.values() for f in files]
+        found = {}
+        exiftool = MetadataWriter.find_exiftool() or "exiftool"
+        for start in range(0, len(wanted), chunk):
+            part = wanted[start:start + chunk]
+            try:
+                result = _run([exiftool, "-j", *MetadataWriter._READ_TAGS,
+                               *part],
+                              capture_output=True, text=True, timeout=120)
+                data = json.loads(result.stdout or "[]",
+                                  parse_int=str, parse_float=str)
+            except Exception:
+                continue  # unreadable files just aren't skipped
+            for entry in data:
+                found[key(entry.get("SourceFile", ""))] = \
+                    MetadataWriter._parse_entry(entry)
+        complete = set()
+        for fp, files in sources.items():
+            title = caption = ""
+            keywords = []
+            for f in files:
+                t, c, k = found.get(key(f), ("", "", []))
+                title, caption = title or t, caption or c
+                keywords = keywords or k
+            if title and caption and keywords:
+                complete.add(fp)
+        return complete
+
+    @staticmethod
+    def _first_text(entry, tags, title=None):
+        """First tag holding real text. For captions (title given), camera
+        boilerplate and a bare copy of the title don't count."""
+        values = []
+        for tag in tags:
+            value = entry.get(tag)
+            text = "" if value is None else str(value).strip()
+            if text and title is not None and (
+                    CAMERA_DESCRIPTION_RE.fullmatch(text)
+                    or same_text(text, title)):
+                continue
+            if text:
+                values.append(text)
+        if not values:
+            return ""
+        first = values[0]
+        # IPTC cuts titles at 64 bytes and captions at 2000, so use the full
+        # version when another field has it.
+        if len(first.encode("utf-8")) >= 60:
+            for other in values[1:]:
+                if len(other) > len(first) and other.startswith(first[:-2]):
+                    return other
+        return first
+
+    @staticmethod
+    def _sidecar_path(raw_path, adobe_naming=False):
+        """The XMP sidecar to write for a RAW file."""
+        adobe = Path(raw_path).with_suffix(".xmp")
+        full = Path(str(raw_path) + ".xmp")
+        xmp_path, other = (adobe, full) if adobe_naming else (full, adobe)
+        # If a sidecar already exists under the OTHER naming convention, write
+        # to that one instead of creating a second file. Two sidecars for one
+        # RAW means the cataloguer keeps reading its own and never sees what we
+        # wrote — and any rating/label living in it gets stranded.
+        if not xmp_path.exists() and other.exists():
+            return other
+        return xmp_path
+
+    @staticmethod
+    def read_existing_text(filepath, use_sidecar=False, adobe_naming=False,
+                           strict=False):
+        """Existing (title, caption) as a write would find them: for a RAW
+        with a sidecar, the sidecar first, then the RAW itself."""
+        title = caption = ""
+        if use_sidecar and Path(filepath).suffix.lower() in RAW_EXTENSIONS:
+            xmp_path = MetadataWriter._sidecar_path(filepath, adobe_naming)
+            if xmp_path.exists():
+                title, caption, _ = MetadataWriter.read_existing_metadata(
+                    str(xmp_path), strict=strict)
+        if not (title and caption):
+            t, c, _ = MetadataWriter.read_existing_metadata(
+                str(filepath), strict=strict)
+            title, caption = title or t, caption or c
+        return title, caption
 
     @staticmethod
     def _sidecar_paths(filepath):
@@ -1415,7 +2155,7 @@ class MetadataWriter:
             return []
         try:
             # -struct is crucial to get the structured data for regions
-            result = subprocess.run(
+            result = _run(
                 [exiftool, "-j", "-struct", "-XMP-mwg-rs:Regions", filepath],
                 capture_output=True, text=True, timeout=10, errors="replace"
             )
@@ -1442,75 +2182,94 @@ class MetadataWriter:
             return []
 
     @staticmethod
+    def _embedded_args(filepath, metadata, backup=True, append_keywords=False,
+                       title_mode="replace", caption_mode="replace"):
+        """ExifTool arguments that write the title, caption and keywords into
+        one file. Every embedded write goes through here, so a fix to one
+        can't miss the others."""
+        # Keywords that weren't generated: "append nothing" keeps what's there
+        append_keywords = append_keywords or metadata.leaves_alone("keywords")
+        args = []
+        if not backup:
+            args.append("-overwrite_original")
+
+        # Mark the IPTC block as UTF-8 so accented keywords (e.g. "Château de
+        # Chenonceau") survive. Without this, exiftool falls back to Latin-1
+        # and readers like Lightroom show a "?" for the accented characters.
+        # Copying the file's own IPTC first re-encodes what's already there;
+        # otherwise an existing accented city or byline would be garbled.
+        # Keywords stay out of the copy because they are rebuilt below.
+        args += ["-tagsFromFile", "@", "-iptc:all", "--iptc:Keywords",
+                 "-codedcharacterset=utf8"]
+
+        # Check existing metadata if we need to keep it or add to it
+        title, caption, existing_keywords = "", "", []
+        if append_keywords or title_mode != "replace" or caption_mode != "replace":
+            title, caption, existing_keywords = \
+                MetadataWriter.read_existing_metadata(filepath, strict=True)
+
+        text = text_to_write("title", metadata, title, title_mode)
+        if text is not None:
+            args.append(f"-IPTC:ObjectName={text}")
+            args.append(f"-XMP:Title={text}")
+
+        text = text_to_write("caption", metadata, caption, caption_mode)
+        if text is not None:
+            args.append(f"-IPTC:Caption-Abstract={text}")
+            args.append(f"-XMP:Description={text}")
+            args.append(f"-EXIF:ImageDescription={text}")
+
+        # Keywords. ExifTool processes args in order, so a bare = clears the
+        # list and the assignments after it build the new one. IPTC is rebuilt
+        # even when appending, so old keywords are re-encoded as UTF-8 too.
+        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
+        args.append("-IPTC:Keywords=")
+        if append_keywords:
+            existing_lower = {k.lower() for k in existing_keywords}
+            kw_list = [kw for kw in kw_list if kw.lower() not in existing_lower]
+            for kw in existing_keywords:
+                args.append(f"-IPTC:Keywords={kw}")
+            op = "+="
+        else:
+            args.append("-XMP:Subject=")
+            args.append("-XMP-lr:HierarchicalSubject=")
+            op = "="
+        for kw in kw_list:
+            args.append(f"-IPTC:Keywords={kw}")
+            args.append(f"-XMP:Subject{op}{kw}")
+            # darktable only reads keywords from here
+            args.append(f"-XMP-lr:HierarchicalSubject{op}{kw}")
+        return args
+
+    @staticmethod
+    def _argfile_lines(args):
+        """Args for ExifTool's -@ input, which takes one per line. A line break
+        inside a caption would be read as a new argument, so those files are
+        sent with HTML escaping (-E)."""
+        if not any("\n" in a or "\r" in a for a in args):
+            return list(args)
+        return ["-E"] + [
+            a.replace("&", "&amp;").replace("\r\n", "\n")
+             .replace("\r", "\n").replace("\n", "&#xa;")
+            for a in args]
+
+    @staticmethod
     def write_metadata(filepath, metadata: PhotoMetadata, backup=True,
-                       append_keywords=False, skip_existing=False,
+                       append_keywords=False, title_mode="replace",
+                       caption_mode="replace",
                        use_sidecar=False, adobe_naming=False):
         """Write title, caption, keywords to file (or XMP sidecar) via exiftool."""
         p = Path(filepath)
         if use_sidecar and p.suffix.lower() in RAW_EXTENSIONS:
             return MetadataWriter._write_sidecar(
                 p, metadata, adobe_naming=adobe_naming,
-                skip_existing=skip_existing, append_keywords=append_keywords)
+                title_mode=title_mode, caption_mode=caption_mode,
+                append_keywords=append_keywords)
 
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
-        # Mark the IPTC block as UTF-8 so accented keywords (e.g. "Château de
-        # Chenonceau") survive. Without this, exiftool falls back to Latin-1
-        # and readers like Lightroom show a "?" for the accented characters.
-        args = [exiftool, "-codedcharacterset=utf8"]
-
-        if not backup:
-            args.append("-overwrite_original")
-
-        # Check existing metadata if we need to skip or append
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if skip_existing or append_keywords:
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(filepath)
-
-        # Title: skip if exists and skip_existing is on
-        if not (skip_existing and existing_title):
-            args.append(f"-IPTC:ObjectName={metadata.title}")
-            args.append(f"-XMP:Title={metadata.title}")
-
-        # Caption: skip if exists and skip_existing is on
-        if not (skip_existing and existing_caption):
-            args.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-            args.append(f"-XMP:Description={metadata.caption}")
-            args.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-        # Keywords: append or replace
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
-        if append_keywords:
-            existing_lower = {k.lower() for k in existing_keywords}
-            new_keywords = [
-                kw for kw in kw_list
-                if kw.lower() not in existing_lower
-            ]
-            for kw in new_keywords:
-                args.append(f"-IPTC:Keywords+={kw}")
-                args.append(f"-XMP:Subject+={kw}")
-                args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-        else:
-            # Two-pass: clear all keywords first, then write new ones
-            clear_args = [exiftool]
-            if not backup:
-                clear_args.append("-overwrite_original")
-            clear_args.extend([
-                "-IPTC:Keywords=",
-                "-XMP:Subject=",
-                "-XMP-lr:HierarchicalSubject=",
-                filepath
-            ])
-            _run(clear_args, capture_output=True, text=True, timeout=15)
-
-            # Now add the new keywords
-            for kw in kw_list:
-                args.append(f"-IPTC:Keywords+={kw}")
-                args.append(f"-XMP:Subject+={kw}")
-                args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-
-        args.append(filepath)
-
+        args = [exiftool] + MetadataWriter._embedded_args(
+            filepath, metadata, backup=backup, append_keywords=append_keywords,
+            title_mode=title_mode, caption_mode=caption_mode) + [filepath]
         result = _run(args, capture_output=True, text=True, timeout=30)
         if result.returncode != 0:
             raise RuntimeError(f"exiftool error: {result.stderr}")
@@ -1518,37 +2277,45 @@ class MetadataWriter:
 
     @staticmethod
     def _write_sidecar(raw_path: Path, metadata: PhotoMetadata, adobe_naming=False,
-                       skip_existing=False, append_keywords=False):
+                       gps_coords=None, title_mode="replace",
+                       caption_mode="replace", append_keywords=False):
         """Write metadata to an XMP sidecar alongside the RAW file.
 
-        Honours skip_existing and append_keywords the same way the embedded
-        path does, reading what's already in the sidecar so existing captions
-        (e.g. from Photo Mechanic) aren't overwritten.
+        Honours the title/caption modes and append_keywords the same way the
+        embedded path does, reading what's already in the sidecar (then the
+        RAW) so existing captions (e.g. from Photo Mechanic) aren't overwritten.
         """
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
-        xmp_path = raw_path.with_suffix(".xmp") if adobe_naming else Path(str(raw_path) + ".xmp")
+        xmp_path = MetadataWriter._sidecar_path(raw_path, adobe_naming)
+        append_keywords = append_keywords or metadata.leaves_alone("keywords")
 
-        # If a sidecar already exists under the OTHER naming convention, write
-        # to that one instead of creating a second file. Two sidecars for one
-        # RAW means the cataloguer keeps reading its own and never sees what we
-        # wrote — and any rating/label living in it gets stranded.
+        # Create a new sidecar from the RAW's own metadata first. Done in one
+        # step with the write below, a title or keywords already inside the RAW
+        # win over the ones we're setting. If the RAW has nothing to copy, no
+        # file appears and the write creates it.
         if not xmp_path.exists():
-            other = (Path(str(raw_path) + ".xmp") if adobe_naming
-                     else raw_path.with_suffix(".xmp"))
-            if other.exists():
-                xmp_path = other
+            _run([exiftool, "-o", str(xmp_path), str(raw_path)],
+                 capture_output=True, text=True, timeout=30)
 
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if (skip_existing or append_keywords) and xmp_path.exists():
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(str(xmp_path))
+        existing_keywords = []
+        if append_keywords and xmp_path.exists():
+            _, _, existing_keywords = MetadataWriter.read_existing_metadata(
+                str(xmp_path), strict=True)
+        title = caption = ""
+        if (title_mode != "replace" or caption_mode != "replace"
+                or metadata.leaves_alone("title")
+                or metadata.leaves_alone("caption")):
+            title, caption = MetadataWriter.read_existing_text(
+                raw_path, True, adobe_naming, strict=True)
 
         args = [exiftool, "-overwrite_original"]
 
-        if not (skip_existing and existing_title):
-            args.append(f"-XMP-dc:Title={metadata.title}")
-        if not (skip_existing and existing_caption):
-            args.append(f"-XMP-dc:Description={metadata.caption}")
+        # Kept text is written back too: it may only be in the RAW so far, and
+        # a catalogue reading the sidecar wouldn't see it.
+        text = text_to_write("title", metadata, title, title_mode)
+        args.append(f"-XMP-dc:Title={title if text is None else text}")
+        text = text_to_write("caption", metadata, caption, caption_mode)
+        args.append(f"-XMP-dc:Description={caption if text is None else text}")
 
         kw_list = MetadataWriter._norm_keywords(metadata.keywords)
         if append_keywords:
@@ -1562,20 +2329,24 @@ class MetadataWriter:
             # single "-Subject= ... +=" pass doesn't reliably clear a list tag
             # on an existing sidecar (matches the embedded path's two-pass).
             if xmp_path.exists():
-                clear_args = [exiftool, "-overwrite_original", "-XMP-dc:Subject=", str(xmp_path)]
-            else:
-                # Create an empty sidecar from the raw file if it doesn't exist
-                clear_args = [exiftool, "-overwrite_original", "-tagsfromfile", str(raw_path), "-XMP-dc:Subject=",
-                     "-XMP-lr:HierarchicalSubject=", "-o", str(xmp_path)]
-
-            subprocess.run(clear_args, capture_output=True, text=True, timeout=15)
-            for kw in metadata.keywords:
+                _run(
+                    [exiftool, "-overwrite_original", "-XMP-dc:Subject=",
+                     "-XMP-lr:HierarchicalSubject=", str(xmp_path)],
+                    capture_output=True, text=True, timeout=15
+                )
+            for kw in kw_list:
                 args.append(f"-XMP-dc:Subject+={kw}")
                 args.append(f"-XMP-lr:HierarchicalSubject+={kw}")
 
-        # Nothing left to write (everything skipped) — leave the sidecar as-is
-        if len(args) <= 2:
-            return True
+        # GPS coordinates — only write if supplied and not already present
+        if gps_coords:
+            existing_gps = read_gps_coordinates(str(raw_path))
+            if not existing_gps:
+                # XMP keeps the hemisphere inside the value ("33,51.6S"),
+                # so it takes a signed number; a separate Ref is ignored.
+                lat, lon = gps_coords
+                args.append(f"-XMP-exif:GPSLatitude={lat}")
+                args.append(f"-XMP-exif:GPSLongitude={lon}")
 
         if xmp_path.exists():
             args.append(str(xmp_path))
@@ -1589,8 +2360,8 @@ class MetadataWriter:
 
     @staticmethod
     def write_metadata_batch(items, backup=True, append_keywords=False,
-                             skip_existing=False, use_sidecar=False,
-                             adobe_naming=False):
+                             title_mode="replace", caption_mode="replace",
+                             use_sidecar=False, adobe_naming=False):
         """Write metadata to multiple files using exiftool -stay_open batch mode.
 
         items: list of (filepath, PhotoMetadata) tuples.
@@ -1614,59 +2385,24 @@ class MetadataWriter:
         # Process regular items in batch mode
         if regular_items:
             try:
+                # Nothing here reads ExifTool's output, so it must not be piped:
+                # an unread pipe fills (4KB on Windows) and ExifTool then
+                # blocks forever on its next write.
                 proc = _popen(
                     [exiftool, "-stay_open", "True", "-@", "-"],
                     stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     encoding="utf-8",
                     errors="replace",
                 )
 
                 for filepath, metadata in regular_items:
-                    arg_lines = []
-                    # UTF-8 IPTC so accented keywords aren't mangled to "?".
-                    arg_lines.append("-codedcharacterset=utf8")
-                    if not backup:
-                        arg_lines.append("-overwrite_original")
-
-                    # Check existing metadata if we need to skip or append
-                    existing_title, existing_caption, existing_keywords = "", "", []
-                    if skip_existing or append_keywords:
-                        existing_title, existing_caption, existing_keywords = \
-                            MetadataWriter.read_existing_metadata(filepath)
-
-                    # Title
-                    if not (skip_existing and existing_title):
-                        arg_lines.append(f"-IPTC:ObjectName={metadata.title}")
-                        arg_lines.append(f"-XMP:Title={metadata.title}")
-
-                    # Caption
-                    if not (skip_existing and existing_caption):
-                        arg_lines.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-                        arg_lines.append(f"-XMP:Description={metadata.caption}")
-                        arg_lines.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-                    # Keywords
-                    if append_keywords:
-                        existing_lower = {k.lower() for k in existing_keywords}
-                        new_keywords = [
-                            kw for kw in metadata.keywords
-                            if kw.lower() not in existing_lower
-                        ]
-                        for kw in new_keywords:
-                            arg_lines.append(f"-IPTC:Keywords+={kw}")
-                            arg_lines.append(f"-XMP:Subject+={kw}")
-                            arg_lines.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-                    else:
-                        arg_lines.append("-IPTC:Keywords=")
-                        arg_lines.append("-XMP:Subject=")
-                        arg_lines.append("-XMP-lr:HierarchicalSubject=")
-                        for kw in metadata.keywords:
-                            arg_lines.append(f"-IPTC:Keywords+={kw}")
-                            arg_lines.append(f"-XMP:Subject+={kw}")
-                            arg_lines.append(f"-XMP-lr:HierarchicalSubject+={kw}")
-
+                    arg_lines = MetadataWriter._argfile_lines(
+                        MetadataWriter._embedded_args(
+                            filepath, metadata, backup=backup,
+                            append_keywords=append_keywords,
+                            title_mode=title_mode, caption_mode=caption_mode))
                     arg_lines.append(filepath)
                     arg_lines.append("-execute")
 
@@ -1686,8 +2422,9 @@ class MetadataWriter:
         for filepath, metadata in sidecar_items:
             try:
                 MetadataWriter._write_sidecar(
-                    Path(filepath), metadata, adobe_naming=adobe_naming
-                )
+                    Path(filepath), metadata, adobe_naming=adobe_naming,
+                    title_mode=title_mode, caption_mode=caption_mode,
+                    append_keywords=append_keywords)
                 success += 1
             except Exception as e:
                 errors.append(f"{os.path.basename(filepath)}: {e}")
@@ -1711,14 +2448,44 @@ class MetadataWriteWorker(QThread):
     finished_writing = Signal(int, int)  # success_count, error_count
 
     def __init__(self, items, backup=True, append_keywords=False,
-                 skip_existing=False, use_sidecar=False, adobe_naming=False):
+                 title_mode="replace", caption_mode="replace",
+                 use_sidecar=False, adobe_naming=False, gps_by_file=None):
         super().__init__()
         self.items = items  # list of (filepath, PhotoMetadata)
         self.backup = backup
         self.append_keywords = append_keywords
-        self.skip_existing = skip_existing
+        self.title_mode = title_mode
+        self.caption_mode = caption_mode
         self.use_sidecar = use_sidecar
         self.adobe_naming = adobe_naming
+        # {filepath: (lat, lon)} — only written to files with no GPS yet
+        self.gps_by_file = gps_by_file or {}
+        self._cancelled = False
+        self._proc = None
+
+    def cancel(self):
+        """Stop after the current file. Killing ExifTool also unblocks a
+        worker that is waiting on its output, so this can't hang on quit."""
+        self._cancelled = True
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    @staticmethod
+    def _warnings_in(lines):
+        """ExifTool's warnings for one file, without the trailing ' - path'."""
+        out = []
+        for line in lines:
+            if line.lower().startswith("warning:"):
+                text = line[len("warning:"):].strip()
+                # Just means the file had no IPTC to re-encode
+                if text.lower().startswith("no writable tags set from"):
+                    continue
+                out.append(text.rsplit(" - ", 1)[0] if " - " in text else text)
+        return "; ".join(dict.fromkeys(out))
 
     def run(self):
         total = len(self.items)
@@ -1750,16 +2517,26 @@ class MetadataWriteWorker(QThread):
         # ── Process regular items using -stay_open batch mode ──
         if regular_items:
             try:
+                # stderr is merged into stdout ON PURPOSE. ExifTool sends its
+                # warnings to stderr, and a separate stderr pipe that nobody
+                # reads fills up (4KB on Windows, 64KB on macOS). ExifTool then
+                # blocks writing its next warning while we block reading
+                # stdout, and the write stalls for good part-way through a
+                # large batch. One pipe, read below, can't do that.
                 proc = _popen(
                     [exiftool, "-stay_open", "True", "-@", "-"],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
                     encoding="utf-8",
                     errors="replace",
                 )
+                self._proc = proc
 
                 for filepath, metadata in regular_items:
+                    if self._cancelled:
+                        break
+                    stopped = False
                     try:
                         arg_lines = self._build_args_for_file(
                             filepath, metadata, exiftool
@@ -1775,11 +2552,20 @@ class MetadataWriteWorker(QThread):
                         while True:
                             line = proc.stdout.readline()
                             if not line:
+                                # End of output with no {ready}: ExifTool has
+                                # gone. Treating that as success would mark
+                                # this and every later file as written.
+                                stopped = True
                                 break
                             line = line.strip()
                             if line == "{ready}":
                                 break
                             output_lines.append(line)
+
+                        if stopped:
+                            raise RuntimeError(
+                                "cancelled" if self._cancelled
+                                else "ExifTool stopped unexpectedly")
 
                         output_text = " ".join(output_lines)
                         if ("error" in output_text.lower()
@@ -1788,7 +2574,8 @@ class MetadataWriteWorker(QThread):
 
                         success_count += 1
                         self.file_done.emit(
-                            os.path.basename(filepath), True, "")
+                            os.path.basename(filepath), True,
+                            self._warnings_in(output_lines))
 
                     except Exception as e:
                         error_count += 1
@@ -1797,6 +2584,13 @@ class MetadataWriteWorker(QThread):
 
                     progress_idx += 1
                     self.progress.emit(progress_idx, total)
+                    if stopped:
+                        raise RuntimeError(
+                            "cancelled" if self._cancelled
+                            else "ExifTool stopped unexpectedly")
+
+                if self._cancelled:
+                    raise RuntimeError("cancelled")
 
                 # Close the batch session
                 proc.stdin.write("-stay_open\nFalse\n")
@@ -1809,18 +2603,39 @@ class MetadataWriteWorker(QThread):
                     error_count += 1
                     self.file_done.emit(
                         os.path.basename(filepath), False,
-                        f"Batch process error: {e}")
+                        "cancelled" if self._cancelled
+                        else f"Batch process error: {e}")
                     progress_idx += 1
                     self.progress.emit(progress_idx, total)
 
+            finally:
+                # Never leave an ExifTool process behind, and wait for it so
+                # it is reaped rather than left as a zombie.
+                proc = self._proc
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        pass
+
         # ── Process sidecar items individually ──
         for filepath, metadata in sidecar_items:
+            if self._cancelled:
+                error_count += 1
+                self.file_done.emit(os.path.basename(filepath), False, "cancelled")
+                progress_idx += 1
+                self.progress.emit(progress_idx, total)
+                continue
             try:
                 MetadataWriter._write_sidecar(
                     Path(filepath), metadata,
                     adobe_naming=self.adobe_naming,
-                    skip_existing=self.skip_existing,
+                    title_mode=self.title_mode,
+                    caption_mode=self.caption_mode,
                     append_keywords=self.append_keywords,
+                    gps_coords=self.gps_by_file.get(filepath),
                 )
                 success_count += 1
                 self.file_done.emit(os.path.basename(filepath), True, "")
@@ -1839,48 +2654,24 @@ class MetadataWriteWorker(QThread):
         Does NOT include the filepath or -execute terminator — those are
         appended by the caller.
         """
-        arg_lines = []
+        arg_lines = MetadataWriter._argfile_lines(
+            MetadataWriter._embedded_args(
+                filepath, metadata, backup=self.backup,
+                append_keywords=self.append_keywords,
+                title_mode=self.title_mode, caption_mode=self.caption_mode))
 
-        if not self.backup:
-            arg_lines.append("-overwrite_original")
-
-        # Read existing metadata if needed for skip/append logic
-        existing_title, existing_caption, existing_keywords = "", "", []
-        if self.skip_existing or self.append_keywords:
-            existing_title, existing_caption, existing_keywords = \
-                MetadataWriter.read_existing_metadata(filepath)
-
-        # Title
-        if not (self.skip_existing and existing_title):
-            arg_lines.append(f"-IPTC:ObjectName={metadata.title}")
-            arg_lines.append(f"-XMP:Title={metadata.title}")
-
-        # Caption
-        if not (self.skip_existing and existing_caption):
-            arg_lines.append(f"-IPTC:Caption-Abstract={metadata.caption}")
-            arg_lines.append(f"-XMP:Description={metadata.caption}")
-            arg_lines.append(f"-EXIF:ImageDescription={metadata.caption}")
-
-        # Keywords
-        kw_list = MetadataWriter._norm_keywords(metadata.keywords)
-        if self.append_keywords:
-            existing_lower = {k.lower() for k in existing_keywords}
-            new_keywords = [
-                kw for kw in kw_list
-                if kw.lower() not in existing_lower
-            ]
-            for kw in new_keywords:
-                arg_lines.append(f"-IPTC:Keywords+={kw}")
-                arg_lines.append(f"-XMP:Subject+={kw}")
-        else:
-            # Replace mode: use plain = for each keyword. ExifTool processes
-            # args in order, so the first = clears the list and subsequent =
-            # assignments append to it within the same -execute block.
-            arg_lines.append("-IPTC:Keywords=")
-            arg_lines.append("-XMP:Subject=")
-            for kw in kw_list:
-                arg_lines.append(f"-IPTC:Keywords={kw}")
-                arg_lines.append(f"-XMP:Subject={kw}")
+        # GPS coordinates — only written if supplied and file has no GPS already
+        coords = self.gps_by_file.get(filepath)
+        if coords:
+            existing_gps = read_gps_coordinates(filepath)
+            if not existing_gps:
+                lat, lon = coords
+                lat_ref = "N" if lat >= 0 else "S"
+                lon_ref = "E" if lon >= 0 else "W"
+                arg_lines.append(f"-GPSLatitude={abs(lat)}")
+                arg_lines.append(f"-GPSLatitudeRef={lat_ref}")
+                arg_lines.append(f"-GPSLongitude={abs(lon)}")
+                arg_lines.append(f"-GPSLongitudeRef={lon_ref}")
 
         return arg_lines
 
@@ -1966,6 +2757,29 @@ class DropZone(QFrame):
 
 
 # ─────────────────────────────────────────────────────────
+# Drop-down menu with a visible arrow
+# ─────────────────────────────────────────────────────────
+
+class ComboBox(QComboBox):
+    """The stylesheet removes Qt's own arrow, which left menus looking like
+    text boxes. Drawn here so there's no image file to bundle."""
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        # From the palette, so it suits the light theme too
+        colour = QColor(self.palette().color(QPalette.Active, QPalette.WindowText))
+        colour.setAlpha(170 if self.isEnabled() else 60)
+        painter.setPen(QPen(colour, 1.6, Qt.SolidLine,
+                            Qt.RoundCap, Qt.RoundJoin))
+        x, y = self.width() - 16, self.height() / 2
+        painter.drawPolyline([QPointF(x - 4, y - 2), QPointF(x, y + 2),
+                              QPointF(x + 4, y - 2)])
+        painter.end()
+
+
+# ─────────────────────────────────────────────────────────
 # Status indicator widget
 # ─────────────────────────────────────────────────────────
 
@@ -1974,6 +2788,7 @@ class StatusDot(QLabel):
         "pending": "#5f5f66",
         "processing": "#d1935e",
         "done": "#7bc9a0",
+        "skipped": "#6f8fa8",
         "error": "#e2796a",
     }
 
@@ -1994,6 +2809,10 @@ class StatusDot(QLabel):
 # ─────────────────────────────────────────────────────────
 
 class PhotoScribe(QMainWindow):
+    # Results from background lookups, delivered on the GUI thread
+    _geocode_done = Signal(object, str)    # ((lat, lon) or None, matched), place
+    _gpx_matched = Signal(int, object)     # run id, {filepath: coords}
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("PhotoScribe")
@@ -2016,6 +2835,9 @@ class PhotoScribe(QMainWindow):
 
         self.photos: list[PhotoItem] = []
         self.worker: Optional[OllamaWorker] = None
+        # Separate from the batch worker: writes posts for one photo on demand.
+        self._posts_worker: Optional[OllamaWorker] = None
+        self._posts_photo: Optional[PhotoItem] = None
         self.settings = QSettings("PhotoScribe", "PhotoScribe")
         self.current_theme = "dark"
         self._detected_folder_context: Optional[FolderContext] = None
@@ -2030,26 +2852,10 @@ class PhotoScribe(QMainWindow):
         self._check_dependencies()
         QTimer.singleShot(500, self._refresh_models)
 
-    def _load_prompt_skills(self, skills_dir="prompt_skills"):
-        """Load prompt fragments from text files in the skills directory, searching recursively."""
-        skills = {}
-        skills_path = _get_resource_path(skills_dir)
-        if not os.path.isdir(skills_path):
-            self.log(f"Warning: Prompt skills directory not found: {skills_path}")
-            return {}
-
-        for root, _, files in os.walk(skills_path):
-            for filename in sorted(files):
-                if not filename.endswith(".txt"):
-                    continue
-                key = os.path.splitext(filename)[0]
-                key = re.sub(r'^\d+_', '', key) # For legacy compatibility
-                try:
-                    with open(os.path.join(root, filename), "r", encoding="utf-8") as f:
-                        skills[key] = f.read()
-                except Exception as e:
-                    self.log(f"Warning: Could not load prompt skill '{filename}': {e}")
-        return skills
+    def _load_prompt_skills(self):
+        """Load the prompt fragments, reporting any problem in the Log."""
+        return load_prompt_skills(
+            log=lambda msg: self.log(f"Warning: {msg}"))
 
     def _set_button_icon(self, button, text, icon_name, fallback_char):
         """Sets a button's icon from the system theme on Linux,
@@ -2231,7 +3037,7 @@ class PhotoScribe(QMainWindow):
         model_layout.setSpacing(8)
 
         model_layout.addWidget(QLabel("Backend:"), 0, 0)
-        self.backend_combo = QComboBox()
+        self.backend_combo = ComboBox()
         self.backend_combo.addItems(["Ollama", "LM Studio / Other", "OpenAI API"])
         self.backend_combo.currentIndexChanged.connect(self._on_backend_changed)
         model_layout.addWidget(self.backend_combo, 0, 1)
@@ -2246,7 +3052,7 @@ class PhotoScribe(QMainWindow):
         model_layout.addWidget(self.recommend_btn, 0, 3)
 
         model_layout.addWidget(QLabel("Model:"), 1, 0)
-        self.model_combo = QComboBox()
+        self.model_combo = ComboBox()
         self.model_combo.setMinimumWidth(200)
         self.model_combo.setEditable(False)
         model_layout.addWidget(self.model_combo, 1, 1, 1, 3)
@@ -2337,7 +3143,7 @@ class PhotoScribe(QMainWindow):
         preset_label.setStyleSheet("color: #7e7c78; font-size: 11px;")
         preset_row.addWidget(preset_label)
 
-        self.prompt_preset_combo = QComboBox()
+        self.prompt_preset_combo = ComboBox()
         self.prompt_preset_combo.setMinimumWidth(160)
         self.prompt_preset_combo.currentTextChanged.connect(self._on_prompt_preset_selected)
         preset_row.addWidget(self.prompt_preset_combo)
@@ -2366,6 +3172,71 @@ class PhotoScribe(QMainWindow):
 
         # Initialise prompt presets
         self._init_prompt_presets()
+
+        # Outputs: what the file caption is for, plus optional ready-to-post
+        # text for social platforms (shown in Results, never written to file).
+        outputs_group = QGroupBox("OUTPUTS")
+        outputs_layout = QVBoxLayout(outputs_group)
+        outputs_layout.setSpacing(10)
+
+        style_row = QHBoxLayout()
+        style_label = QLabel("Caption written to the file:")
+        style_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        style_row.addWidget(style_label)
+        self.file_style_combo = ComboBox()
+        for sid, label, _ in FILE_STYLES:
+            self.file_style_combo.addItem(label, sid)
+        self.file_style_combo.setToolTip(
+            "What the title, caption and keywords written INTO the photo are\n"
+            "for. Lightroom, Flickr, WordPress and stock agencies all read them."
+        )
+        style_row.addWidget(self.file_style_combo)
+        style_row.addStretch()
+        outputs_layout.addLayout(style_row)
+
+        posts_label = QLabel("Also write posts for:")
+        posts_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        outputs_layout.addWidget(posts_label)
+        posts_row = QHBoxLayout()
+        posts_row.setSpacing(18)
+        self.post_checks = {}
+        for pid, label, _, _ in POST_TARGETS:
+            cb = QCheckBox(label)
+            cb.toggled.connect(self._update_first_person_enabled)
+            self.post_checks[pid] = cb
+            posts_row.addWidget(cb)
+        posts_row.addStretch()
+        outputs_layout.addLayout(posts_row)
+
+        self.batch_posts_check = QCheckBox(
+            "Write posts for every photo during Generate"
+        )
+        self.batch_posts_check.setToolTip(
+            "Off: write posts one photo at a time from Results, only for the\n"
+            "photos you'll actually share. On: write them for the whole batch,\n"
+            "which takes considerably longer."
+        )
+        outputs_layout.addWidget(self.batch_posts_check)
+
+        self.first_person_check = QCheckBox(
+            "Write posts in the first person, as the photographer"
+        )
+        self.first_person_check.setToolTip(
+            "e.g. 'Caught this one just as the light went'. Off writes posts\n"
+            "in a neutral voice. Alt text is always neutral."
+        )
+        outputs_layout.addWidget(self.first_person_check)
+
+        outputs_hint = QLabel(
+            "Use Write posts on a photo in Results to write the ticked posts "
+            "for it. They are never written into the photo. Writing them for "
+            "every photo during Generate roughly doubles its time with all five."
+        )
+        outputs_hint.setObjectName("cardHint")
+        outputs_hint.setWordWrap(True)
+        outputs_layout.addWidget(outputs_hint)
+        settings_layout.addWidget(outputs_group)
+        self._update_first_person_enabled()
 
         # Batch context
         context_group = CollapsibleGroupBox("BATCH CONTEXT")
@@ -2418,6 +3289,102 @@ class PhotoScribe(QMainWindow):
             edit.setPlaceholderText(placeholder)
             context_layout.addWidget(edit, row, 1)
             self.context_fields[key] = edit
+
+        # GPS coordinates row (after Notes): written to photos with no GPS
+        gps_row = len(fields) + 1
+        gps_lbl = QLabel("GPS:")
+        gps_lbl.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        context_layout.addWidget(gps_lbl, gps_row, 0)
+
+        gps_inner = QHBoxLayout()
+        gps_inner.setSpacing(4)
+        self.ctx_gps_lat = QLineEdit()
+        self.ctx_gps_lat.setPlaceholderText("Latitude")
+        self.ctx_gps_lat.setFixedWidth(110)
+        gps_inner.addWidget(self.ctx_gps_lat)
+        self.ctx_gps_lon = QLineEdit()
+        self.ctx_gps_lon.setPlaceholderText("Longitude")
+        self.ctx_gps_lon.setFixedWidth(110)
+        gps_inner.addWidget(self.ctx_gps_lon)
+        self.gps_status_lbl = QLabel("")
+        gps_inner.addWidget(self.gps_status_lbl)
+        gps_inner.addStretch()
+        self.gps_lookup_btn = QPushButton("Look up")
+        self.gps_lookup_btn.setFixedHeight(26)
+        self.gps_lookup_btn.setStyleSheet("font-size: 11px; padding: 2px 10px;")
+        self.gps_lookup_btn.setToolTip(
+            "Find coordinates for the Location text using OpenStreetMap.\n"
+            "Written to every photo that has no GPS and no match in a track."
+        )
+        self.gps_lookup_btn.clicked.connect(self._lookup_gps_from_location)
+        gps_inner.addWidget(self.gps_lookup_btn)
+        context_layout.addLayout(gps_inner, gps_row, 1)
+
+        # True while the coordinates came from a lookup rather than the user,
+        # so a later edit to Location can safely replace them.
+        self._gps_from_lookup = False
+        for box in (self.ctx_gps_lat, self.ctx_gps_lon):
+            box.textEdited.connect(self._on_gps_edited)
+
+        # Look up coordinates a moment after the user stops typing a place.
+        # textEdited, not textChanged: a location PhotoScribe filled in from a
+        # folder name must never be geocoded and written without a check.
+        self._gps_debounce_timer = QTimer(self)
+        self._gps_debounce_timer.setSingleShot(True)
+        self._gps_debounce_timer.setInterval(1500)
+        self._gps_debounce_timer.timeout.connect(self._auto_geocode_location)
+        self.context_fields["ctx_location"].textEdited.connect(
+            self._on_location_text_edited
+        )
+        self._geocode_done.connect(self._apply_geocode_result)
+
+        # GPX track row: per-photo positions from a phone or GPS logger
+        gpx_row = gps_row + 1
+        gpx_lbl = QLabel("Track:")
+        gpx_lbl.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        context_layout.addWidget(gpx_lbl, gpx_row, 0)
+
+        gpx_inner = QHBoxLayout()
+        gpx_inner.setSpacing(4)
+        self.gpx_load_btn = QPushButton("Load GPX…")
+        self.gpx_load_btn.setFixedHeight(26)
+        self.gpx_load_btn.setStyleSheet("font-size: 11px; padding: 2px 10px;")
+        self.gpx_load_btn.setToolTip(
+            "Match each photo's capture time to a GPS track recorded on your\n"
+            "phone or a logger. Matched photos get their own coordinates."
+        )
+        self.gpx_load_btn.clicked.connect(self._load_gpx)
+        gpx_inner.addWidget(self.gpx_load_btn)
+        self.gpx_status_lbl = QLabel("")
+        self.gpx_status_lbl.setStyleSheet("color: #9a9aa0; font-size: 11px;")
+        gpx_inner.addWidget(self.gpx_status_lbl, 1)
+        clock_lbl = QLabel("Camera clock:")
+        clock_lbl.setStyleSheet("color: #8f8d89; font-size: 11px;")
+        gpx_inner.addWidget(clock_lbl)
+        self.gpx_offset_combo = ComboBox()
+        self.gpx_offset_combo.addItem("Auto", None)
+        for hours in GPX_UTC_OFFSETS:
+            self.gpx_offset_combo.addItem(_fmt_utc_offset(hours), hours)
+        self.gpx_offset_combo.setToolTip(
+            "The time zone your camera's clock is set to.\n"
+            "Auto uses the zone saved in the photo, or this computer's zone.\n"
+            "Set it if the camera was left on home time while travelling."
+        )
+        self.gpx_offset_combo.currentIndexChanged.connect(self._match_gpx)
+        gpx_inner.addWidget(self.gpx_offset_combo)
+        self.gpx_clear_btn = QPushButton("Clear")
+        self.gpx_clear_btn.setFixedHeight(26)
+        self.gpx_clear_btn.setStyleSheet("font-size: 11px; padding: 2px 10px;")
+        self.gpx_clear_btn.setVisible(False)
+        self.gpx_clear_btn.clicked.connect(self._clear_gpx)
+        gpx_inner.addWidget(self.gpx_clear_btn)
+        context_layout.addLayout(gpx_inner, gpx_row, 1)
+
+        self._gpx_points = []
+        self._gpx_files = []
+        self._gpx_match_seq = 0
+        self._gpx_matched.connect(self._apply_gpx_matches)
+
         settings_layout.addWidget(context_group)
 
         # Options
@@ -2440,12 +3407,6 @@ class PhotoScribe(QMainWindow):
         )
         self.append_keywords_check.setChecked(False)
         checks_grid.addWidget(self.append_keywords_check, 0, 1)
-
-        self.skip_existing_check = QCheckBox(
-            "Skip title/caption if file already has them"
-        )
-        self.skip_existing_check.setChecked(False)
-        checks_grid.addWidget(self.skip_existing_check, 1, 0)
 
         self.describe_people_check = QCheckBox(
             "Describe people in photos (positions, roles, actions)"
@@ -2500,6 +3461,11 @@ class PhotoScribe(QMainWindow):
         self.gps_overwrite_check = QCheckBox(
             "Overwrite existing location with GPS data"
         )
+        self.gps_overwrite_check.setToolTip(
+            "When a photo has its own GPS or place name, use that instead of\n"
+            "the Location typed in Batch Context. Photos without one still\n"
+            "use the typed location."
+        )
         self.gps_overwrite_check.setChecked(False)
         self.gps_overwrite_check.setEnabled(False)
         self.gps_lookup_check.toggled.connect(self.gps_overwrite_check.setEnabled)
@@ -2518,42 +3484,85 @@ class PhotoScribe(QMainWindow):
         self.auto_write_check.setToolTip(
             "When on, metadata is written to your files as soon as generation\n"
             "finishes — useful for leaving a large folder to run unattended.\n"
-            "Honours your backup/append/skip options below."
+            "Honours your backup, keyword and title/caption options."
         )
-        checks_grid.addWidget(self.auto_write_check, 5, 0)
-        
+        checks_grid.addWidget(self.auto_write_check, 1, 0)
+
+        self.skip_complete_check = QCheckBox(
+            "Skip photos that already have a title, caption and keywords"
+        )
+        self.skip_complete_check.setChecked(False)
+        self.skip_complete_check.setToolTip(
+            "Leaves those photos out before anything is sent to the model,\n"
+            "so you can run a whole folder again and only its new or failed\n"
+            "photos are processed. Goes by what's in the file (or its .xmp\n"
+            "sidecar), so photos captioned in other software count too.\n"
+            "Text the camera wrote by itself doesn't count as a caption.\n"
+            "Regenerate (right-click a photo) always processes it."
+        )
+        checks_grid.addWidget(self.skip_complete_check, 6, 0, 1, 2)
+
         # Generation options
         gen_options_layout = QHBoxLayout()
         gen_options_layout.setSpacing(12)
         gen_options_layout.addWidget(QLabel("Generate:"))
-        
+
         self.generate_title_check = QCheckBox("Title")
         self.generate_title_check.setChecked(True)
         gen_options_layout.addWidget(self.generate_title_check)
-        
+
         self.generate_caption_check = QCheckBox("Caption")
         self.generate_caption_check.setChecked(True)
         gen_options_layout.addWidget(self.generate_caption_check)
-        
+
         self.generate_keywords_check = QCheckBox("Keywords")
         self.generate_keywords_check.setChecked(True)
         gen_options_layout.addWidget(self.generate_keywords_check)
         gen_options_layout.addStretch()
-        checks_grid.addLayout(gen_options_layout, 5, 1)
+        checks_grid.addLayout(gen_options_layout, 5, 0, 1, 2)
         options_layout.addLayout(checks_grid)
+
+        existing_row = QHBoxLayout()
+        self.text_mode_combos = {}
+        for name in ("title", "caption"):
+            mode_label = QLabel(f"Existing {name}")
+            mode_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+            mode_label.setFixedWidth(110)
+            existing_row.addWidget(mode_label)
+            combo = ComboBox()
+            for mode_id, mode_text in TEXT_MODES:
+                combo.addItem(mode_text, mode_id)
+            combo.setFixedWidth(170)
+            combo.setToolTip(
+                f"What to do when a photo already has a {name}.\n"
+                f"Photos without one always get the new {name}.\n"
+                "Add to existing puts the new text after what's there. Doing\n"
+                "that again to the same files in a later session adds more."
+            )
+            existing_row.addWidget(combo)
+            existing_row.addSpacing(16)
+            self.text_mode_combos[name] = combo
+        existing_row.addStretch()
+        options_layout.addLayout(existing_row)
 
         sidecar_naming_row = QHBoxLayout()
         sidecar_naming_label = QLabel("DAM")
-        sidecar_naming_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        sidecar_naming_label.setStyleSheet(
+            "QLabel { color: #8f8d89; font-size: 12px; }"
+            "QLabel:disabled { color: #5f5f66; }")
         sidecar_naming_label.setFixedWidth(110)
         sidecar_naming_row.addWidget(sidecar_naming_label)
-        self.sidecar_naming_combo = QComboBox()
+        self.sidecar_naming_combo = ComboBox()
         self.sidecar_naming_combo.addItems([
             "Adobe / Lightroom / PhotoLab  (photo.xmp)",
             "Darktable / DigiKam  (photo.cr2.xmp)",
         ])
         self.sidecar_naming_combo.setCurrentIndex(0)
-        self.sidecar_naming_combo.setFixedWidth(300)
+        self.sidecar_naming_combo.setFixedWidth(340)
+        self.sidecar_naming_combo.setToolTip(
+            "How .xmp sidecar files are named, to suit your photo software.\n"
+            "Only used when \"Write to XMP sidecar for RAW files\" is ticked."
+        )
         sidecar_naming_row.addWidget(self.sidecar_naming_combo)
         sidecar_naming_row.addStretch()
         options_layout.addLayout(sidecar_naming_row)
@@ -2565,7 +3574,7 @@ class PhotoScribe(QMainWindow):
         image_size_label.setStyleSheet("color: #a0a0a0; font-size: 12px;")
         image_size_label.setFixedWidth(110)
         image_size_row.addWidget(image_size_label)
-        self.image_size_combo = QComboBox()
+        self.image_size_combo = ComboBox()
         self.image_size_combo.addItems([
             "Low (512px)", "Standard (1024px)", "High (2048px)"
         ])
@@ -2581,7 +3590,7 @@ class PhotoScribe(QMainWindow):
         response_length_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
         response_length_label.setFixedWidth(110)
         response_length_row.addWidget(response_length_label)
-        self.response_length_combo = QComboBox()
+        self.response_length_combo = ComboBox()
         self.response_length_combo.addItems(["Fewer keywords", "Standard", "More keywords"])
         self.response_length_combo.setCurrentIndex(1)
         self.response_length_combo.setFixedWidth(200)
@@ -2721,7 +3730,8 @@ class PhotoScribe(QMainWindow):
         # Right: detail/edit panel
         detail_widget = QWidget()
         detail_layout = QVBoxLayout(detail_widget)
-        detail_layout.setContentsMargins(8, 0, 0, 0)
+        # Right margin leaves room for the scroll bar beside the copy buttons.
+        detail_layout.setContentsMargins(8, 0, 14, 0)
         detail_layout.setSpacing(8)
 
         # Folder path in results
@@ -2743,6 +3753,10 @@ class PhotoScribe(QMainWindow):
         self.detail_preview = QLabel()
         self.detail_preview.setObjectName("detailPreview")
         self.detail_preview.setFixedHeight(380)
+        # Ignore the pixmap's width when sizing: otherwise a 720px preview
+        # forces the panel wider than its scroll area and the right-hand edge
+        # (including the copy buttons) is clipped off.
+        self.detail_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.detail_preview.setAlignment(Qt.AlignCenter)
         self.detail_preview.setStyleSheet(
             "background-color: #17171a; border: 1px solid #2a2a2f; "
@@ -2757,7 +3771,9 @@ class PhotoScribe(QMainWindow):
             "color: #7e7c78; font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
-        detail_layout.addWidget(self.detail_title_label)
+        detail_layout.addLayout(self._field_header(
+            self.detail_title_label,
+            self._make_copy_button(lambda: self.detail_title.text(), "title")))
         self.detail_title = QLineEdit()
         self.detail_title.setPlaceholderText("Title")
         self.detail_title.textChanged.connect(self._on_detail_edited)
@@ -2769,7 +3785,10 @@ class PhotoScribe(QMainWindow):
             "color: #7e7c78; font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
-        detail_layout.addWidget(self.detail_caption_label)
+        detail_layout.addLayout(self._field_header(
+            self.detail_caption_label,
+            self._make_copy_button(
+                lambda: self.detail_caption.toPlainText(), "caption")))
         self.detail_caption = QTextEdit()
         self.detail_caption.setPlaceholderText("Caption / description")
         self.detail_caption.setMinimumHeight(80)
@@ -2783,12 +3802,15 @@ class PhotoScribe(QMainWindow):
             "color: #7e7c78; font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
-        detail_layout.addWidget(kw_label)
+        detail_layout.addLayout(self._field_header(
+            kw_label,
+            self._make_copy_button(
+                lambda: self.detail_keywords.toPlainText(), "keywords")))
         self.detail_keywords = QTextEdit()
         self.detail_keywords.setPlaceholderText(
             "Comma-separated keywords"
         )
-        self.detail_keywords.setMinimumHeight(60)
+        self.detail_keywords.setMinimumHeight(80)
         self.detail_keywords.setMaximumHeight(120)
         self.detail_keywords.textChanged.connect(self._on_detail_edited)
         detail_layout.addWidget(self.detail_keywords)
@@ -2798,9 +3820,65 @@ class PhotoScribe(QMainWindow):
         self.kw_count_label.setStyleSheet("color: #5f5f66; font-size: 11px; border: none;")
         detail_layout.addWidget(self.kw_count_label)
 
+        # Posts: one box per platform, shown only when the photo has one.
+        self.posts_header = QLabel("POSTS · copy and paste, not written to the file")
+        self.posts_header.setStyleSheet(
+            "color: #d1935e; font-size: 10px; font-weight: 700; "
+            "letter-spacing: 1px; margin-top: 10px; border: none;"
+        )
+        self.write_posts_btn = QPushButton("Write posts")
+        self.write_posts_btn.setFixedHeight(26)
+        self.write_posts_btn.setStyleSheet("font-size: 11px; padding: 2px 12px;")
+        self.write_posts_btn.clicked.connect(self._write_posts_for_current)
+        posts_row = QHBoxLayout()
+        posts_row.setContentsMargins(0, 0, 0, 0)
+        posts_row.addWidget(self.posts_header)
+        posts_row.addStretch()
+        posts_row.addWidget(self.write_posts_btn)
+        self.posts_row_widget = QWidget()
+        self.posts_row_widget.setLayout(posts_row)
+        self.posts_row_widget.setVisible(False)
+        detail_layout.addWidget(self.posts_row_widget)
+        self.post_boxes = {}
+        for pid, label, limit, _ in POST_TARGETS:
+            box = QWidget()
+            box_layout = QVBoxLayout(box)
+            box_layout.setContentsMargins(0, 0, 0, 0)
+            box_layout.setSpacing(4)
+            name = QLabel(label.upper())
+            name.setStyleSheet(
+                "color: #7e7c78; font-size: 10px; font-weight: 600; "
+                "letter-spacing: 1px; margin-top: 4px; border: none;"
+            )
+            count = QLabel("")
+            count.setStyleSheet("color: #5f5f66; font-size: 11px; border: none;")
+            edit = QTextEdit()
+            # Tall enough to read a typical post without an inner scroll bar;
+            # the short formats get short boxes.
+            short = limit is not None and limit <= 300
+            edit.setMinimumHeight(78 if short else 128)
+            edit.setMaximumHeight(110 if short else 220)
+            edit.textChanged.connect(self._on_post_edited)
+            btn = self._make_copy_button(
+                lambda e=edit: e.toPlainText(), f"{label} post")
+            head = self._field_header(name, btn)
+            head.insertWidget(2, count)
+            box_layout.addLayout(head)
+            box_layout.addWidget(edit)
+            box.setVisible(False)
+            detail_layout.addWidget(box)
+            self.post_boxes[pid] = (box, edit, count, btn)
+
         detail_layout.addStretch()
 
-        results_splitter.addWidget(detail_widget)
+        # Scrollable, since a photo with several posts runs well past the
+        # height of the window.
+        detail_scroll = QScrollArea()
+        detail_scroll.setWidgetResizable(True)
+        detail_scroll.setFrameShape(QFrame.NoFrame)
+        detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        detail_scroll.setWidget(detail_widget)
+        results_splitter.addWidget(detail_scroll)
         results_splitter.setSizes([250, 500])
 
         results_layout.addWidget(results_splitter)
@@ -2988,12 +4066,18 @@ class PhotoScribe(QMainWindow):
         self.backup_check.setChecked(backup == "true")
         append_kw = self.settings.value("append_keywords", "false")
         self.append_keywords_check.setChecked(append_kw == "true")
-        skip_existing = self.settings.value("skip_existing", "false")
-        self.skip_existing_check.setChecked(skip_existing == "true")
+        # Before 1.8.3 one checkbox covered both the title and the caption
+        old_skip = self.settings.value("skip_existing", "false") == "true"
+        for name, combo in self.text_mode_combos.items():
+            mode = self.settings.value(
+                f"{name}_mode", "keep" if old_skip else "replace")
+            combo.setCurrentIndex(max(combo.findData(mode), 0))
         auto_write = self.settings.value("auto_write", "false")
         self.auto_write_check.setChecked(auto_write == "true")
         gps_overwrite = self.settings.value("gps_overwrite", "false")
         self.gps_overwrite_check.setChecked(gps_overwrite == "true")
+        self.skip_complete_check.setChecked(
+            self.settings.value("skip_complete", "false") == "true")
         sidecar = self.settings.value("use_sidecar", "true")
         self.sidecar_check.setChecked(sidecar == "true")
         face_tags = self.settings.value("use_face_tags", "true")
@@ -3019,10 +4103,27 @@ class PhotoScribe(QMainWindow):
         self.gps_lookup_check.blockSignals(True)
         self.gps_lookup_check.setChecked(gps_lookup == "true")
         self.gps_lookup_check.blockSignals(False)
+        self.gps_overwrite_check.setEnabled(gps_lookup == "true")
         folder_context = self.settings.value("folder_context", "true")
         self.folder_context_check.setChecked(folder_context == "true")
+        clock = self.settings.value("gpx_camera_clock", "Auto")
+        idx = self.gpx_offset_combo.findText(str(clock))
+        if idx >= 0:
+            self.gpx_offset_combo.setCurrentIndex(idx)
         exif_date_fallback = self.settings.value("exif_date_fallback", "true")
         self.exif_date_fallback_check.setChecked(exif_date_fallback == "true")
+        idx = self.file_style_combo.findData(
+            self.settings.value("file_style", "catalogue"))
+        self.file_style_combo.setCurrentIndex(max(idx, 0))
+        saved_posts = set(filter(None, str(
+            self.settings.value("post_targets", "") or "").split(",")))
+        for pid, cb in self.post_checks.items():
+            cb.setChecked(pid in saved_posts)
+        self.first_person_check.setChecked(
+            self.settings.value("posts_first_person", "false") == "true")
+        self.batch_posts_check.setChecked(
+            self.settings.value("posts_in_batch", "false") == "true")
+        self._update_first_person_enabled()
         self._load_folder_presets()
 
         generate_title = self.settings.value("generate_title", "true")
@@ -3054,10 +4155,8 @@ class PhotoScribe(QMainWindow):
             "append_keywords",
             "true" if self.append_keywords_check.isChecked() else "false"
         )
-        self.settings.setValue(
-            "skip_existing",
-            "true" if self.skip_existing_check.isChecked() else "false"
-        )
+        for name in self.text_mode_combos:
+            self.settings.setValue(f"{name}_mode", self._text_mode(name))
         self.settings.setValue(
             "auto_write",
             "true" if self.auto_write_check.isChecked() else "false"
@@ -3065,6 +4164,10 @@ class PhotoScribe(QMainWindow):
         self.settings.setValue(
             "gps_overwrite",
             "true" if self.gps_overwrite_check.isChecked() else "false"
+        )
+        self.settings.setValue(
+            "skip_complete",
+            "true" if self.skip_complete_check.isChecked() else "false"
         )
         self.settings.setValue(
             "use_sidecar",
@@ -3075,12 +4178,26 @@ class PhotoScribe(QMainWindow):
             "true" if self.gps_lookup_check.isChecked() else "false"
         )
         self.settings.setValue(
+            "gpx_camera_clock", self.gpx_offset_combo.currentText())
+        self.settings.setValue(
             "folder_context",
             "true" if self.folder_context_check.isChecked() else "false"
         )
         self.settings.setValue(
             "exif_date_fallback",
             "true" if self.exif_date_fallback_check.isChecked() else "false"
+        )
+        self.settings.setValue(
+            "file_style", self.file_style_combo.currentData() or "catalogue")
+        self.settings.setValue(
+            "post_targets", ",".join(self._selected_post_targets()))
+        self.settings.setValue(
+            "posts_first_person",
+            "true" if self.first_person_check.isChecked() else "false"
+        )
+        self.settings.setValue(
+            "posts_in_batch",
+            "true" if self.batch_posts_check.isChecked() else "false"
         )
         self.settings.setValue("sidecar_naming", str(self.sidecar_naming_combo.currentIndex()))
         self.settings.setValue("response_length", str(self.response_length_combo.currentIndex()))
@@ -3113,17 +4230,263 @@ class PhotoScribe(QMainWindow):
 
 
 
+    def _background_threads(self):
+        """Every worker thread the window may own, running or not."""
+        names = ("worker", "_posts_worker", "_write_worker", "_file_loader",
+                 "_pull_thread")
+        return [t for t in (getattr(self, n, None) for n in names) if t is not None]
+
+    def _hard_exit(self):
+        """Leave at once, skipping interpreter teardown. Only used when a
+        worker thread won't stop: tearing down with a QThread still running
+        makes Qt abort the process, which Windows reports as a crash."""
+        os._exit(0)
+
     def closeEvent(self, event):
+        writer = getattr(self, "_write_worker", None)
+        if writer is not None and writer.isRunning():
+            reply = QMessageBox.question(
+                self, "Still writing metadata",
+                "PhotoScribe is still writing metadata to your files.\n\n"
+                "Quit anyway? Files already written are fine, but the rest "
+                "won't be written.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No
+            )
+            if reply != QMessageBox.Yes:
+                event.ignore()
+                return
+
         self._save_settings()
-        if self.worker and self.worker.isRunning():
-            self.worker.cancel()
-            self.worker.wait(3000)
         # Save progress if there are processed photos
         if any(p.status == "done" for p in self.photos):
             self._save_progress()
+
+        # Ask every worker to stop, then give each a moment. Closing the
+        # window used to wait only for the generation worker, so quitting
+        # during a write (or a stalled one) tore the app down around a live
+        # thread and Qt aborted: "QThread: Destroyed while thread is still
+        # running".
+        threads = self._background_threads()
+        for t in threads:
+            if t.isRunning() and hasattr(t, "cancel"):
+                t.cancel()
+        still_running = [t for t in threads if t.isRunning() and not t.wait(4000)]
+        if still_running:
+            # e.g. a model request that hasn't timed out yet. Everything worth
+            # keeping is already saved above.
+            self.settings.sync()
+            self._hard_exit()
         event.accept()
 
     # ── Logging ──
+
+    def _text_mode(self, name):
+        """replace, keep or add, for "title" or "caption"."""
+        return self.text_mode_combos[name].currentData() or "replace"
+
+    def _worker_settings(self, post_targets, posts_only=False, photos=None):
+        """Everything a generation run needs from the UI, shared by Generate
+        and by Write posts so the two can't drift apart."""
+        max_tokens_map = {0: 2048, 1: 4096, 2: 8192}
+        image_size_map = {0: 512, 1: 1024, 2: 2048}
+        base = 1024 if posts_only else max_tokens_map.get(
+            self.response_length_combo.currentIndex(), 2048)
+        return dict(
+            photos=self.photos if photos is None else photos,
+            model=self.model_combo.currentText(),
+            prompt=self.prompt_edit.toPlainText(),
+            context=self._get_context_string(),
+            ollama_url=self.ollama_url.text().rstrip("/"),
+            api_key=self.api_key_edit.text() or (
+                os.environ.get("OPENAI_API_KEY")
+                if self.backend == "openai_api" else None),
+            timeout=self.timeout_spinbox.value(),
+            image_size=image_size_map.get(
+                self.image_size_combo.currentIndex(), 1024),
+            prompt_skills=self._prompt_skills,
+            use_face_tags=self.face_tags_check.isChecked(),
+            generate_title=self.generate_title_check.isChecked(),
+            generate_caption=self.generate_caption_check.isChecked(),
+            generate_keywords=self.generate_keywords_check.isChecked(),
+            keywords_list=self._get_keywords_list(),
+            backend=getattr(self, "backend", "ollama"),
+            # Each post adds a few hundred tokens of output on top.
+            max_tokens=base + 300 * len(post_targets),
+            describe_people=self.describe_people_check.isChecked(),
+            title_mode=self._text_mode("title"),
+            caption_mode=self._text_mode("caption"),
+            use_sidecar=self.sidecar_check.isChecked(),
+            adobe_naming=self.sidecar_naming_combo.currentIndex() == 0,
+            gps_lookup=self.gps_lookup_check.isChecked(),
+            has_manual_location=bool(
+                self.context_fields["ctx_location"].text().strip()),
+            gps_overwrite=self.gps_overwrite_check.isChecked(),
+            exif_date=self.exif_date_fallback_check.isChecked(),
+            has_manual_date=bool(
+                self.context_fields["ctx_datetime"].text().strip()),
+            file_style=self.file_style_combo.currentData() or "catalogue",
+            post_targets=post_targets,
+            first_person=self.first_person_check.isChecked(),
+            posts_only=posts_only,
+            skip_complete=self.skip_complete_check.isChecked(),
+            force_paths=getattr(self, "_force_paths", None),
+        )
+
+    def _write_posts_for_current(self):
+        """Results → Write posts: write the ticked posts for the photo on
+        screen, leaving its title, caption and keywords alone."""
+        targets = self._selected_post_targets()
+        completed = self._get_completed_photos()
+        idx = self._current_result_index
+        if not targets or not (0 <= idx < len(completed)):
+            return
+        if (self.worker and self.worker.isRunning()) or \
+                (self._posts_worker and self._posts_worker.isRunning()):
+            self.status_label.setText("Wait for the current generation to finish")
+            return
+        if not self.model_combo.currentText():
+            self.status_label.setText("No model selected — click Refresh to connect")
+            return
+        photo = completed[idx]
+        self._posts_photo = photo
+        self._posts_worker = OllamaWorker(**self._worker_settings(
+            post_targets=targets, posts_only=True, photos=[photo]))
+        self._posts_worker.result.connect(self._on_posts_result)
+        self._posts_worker.log_message.connect(self.log)
+        self._posts_worker.finished_all.connect(self._on_posts_finished)
+        self.write_posts_btn.setEnabled(False)
+        self.write_posts_btn.setText("Writing posts…")
+        self.status_label.setText(f"Writing posts for {photo.filename}…")
+        self._posts_worker.start()
+
+    def _on_posts_result(self, index, result):
+        photo = getattr(self, "_posts_photo", None)
+        if photo is None:
+            return
+        if isinstance(result, PhotoMetadata):
+            # Merge: a rewrite replaces the platforms asked for and keeps any
+            # others the photo already had.
+            photo.metadata.posts.update(result.posts)
+            self._save_progress()
+            completed = self._get_completed_photos()
+            if 0 <= self._current_result_index < len(completed) and \
+                    completed[self._current_result_index] is photo:
+                self._load_detail(photo)
+            self.status_label.setText(f"Posts written for {photo.filename}")
+        else:
+            self.status_label.setText(f"Couldn't write posts: {result}")
+
+    def _on_posts_finished(self):
+        self._posts_photo = None
+        QTimer.singleShot(500, lambda: setattr(self, "_posts_worker", None))
+        self._update_write_posts_btn()
+
+    def _update_write_posts_btn(self, *_):
+        """Enabled only with a photo on screen and at least one post ticked."""
+        if not hasattr(self, "write_posts_btn"):
+            return
+        busy = bool(getattr(self, "_posts_worker", None)
+                    and self._posts_worker.isRunning())
+        completed = self._get_completed_photos() if hasattr(self, "photos") else []
+        idx = getattr(self, "_current_result_index", -1)
+        photo = completed[idx] if 0 <= idx < len(completed) else None
+        has_posts = bool(photo and (photo.metadata.posts or {}))
+        targets = self._selected_post_targets()
+        self.write_posts_btn.setText("Rewrite posts" if has_posts else "Write posts")
+        self.write_posts_btn.setEnabled(bool(photo and targets and not busy))
+        self.write_posts_btn.setToolTip(
+            "Write the posts ticked in Settings → Outputs for this photo."
+            if targets else
+            "Tick the posts you want in Settings → Outputs first."
+        )
+
+    def _selected_post_targets(self):
+        return [pid for pid in POST_TARGET_IDS if self.post_checks[pid].isChecked()]
+
+    def _update_first_person_enabled(self, *_):
+        """Voice and batch writing only matter when there's a post to write."""
+        any_posts = bool(self._selected_post_targets())
+        if hasattr(self, "first_person_check"):
+            self.first_person_check.setEnabled(any_posts)
+        if hasattr(self, "batch_posts_check"):
+            self.batch_posts_check.setEnabled(any_posts)
+        self._update_write_posts_btn()
+
+    @staticmethod
+    def _field_header(label, button):
+        """A field label with a copy button at the right-hand end."""
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(label)
+        row.addStretch()
+        row.addWidget(button)
+        return row
+
+    def _copy_icons(self):
+        """Painted (not font-glyph) icons, so they look the same on every OS:
+        two overlapping sheets for copy, a tick once copied."""
+        if getattr(self, "_icons", None):
+            return self._icons
+        def paint(draw, colour):
+            pm = QPixmap(32, 32)
+            pm.fill(Qt.transparent)
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.scale(2, 2)
+            pen = QPen(QColor(colour))
+            pen.setWidthF(1.3)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            draw(p)
+            p.end()
+            return QIcon(pm)
+        def sheets(p):
+            p.drawRoundedRect(QRectF(5.5, 5.5, 8, 8), 1.8, 1.8)
+            back = QPainterPath()
+            back.moveTo(4.5, 10.5)
+            back.lineTo(3.8, 10.5)
+            back.quadTo(2.5, 10.5, 2.5, 9.2)
+            back.lineTo(2.5, 3.8)
+            back.quadTo(2.5, 2.5, 3.8, 2.5)
+            back.lineTo(9.2, 2.5)
+            back.quadTo(10.5, 2.5, 10.5, 3.8)
+            back.lineTo(10.5, 4.5)
+            p.drawPath(back)
+        def tick(p):
+            path = QPainterPath()
+            path.moveTo(3.5, 8.5)
+            path.lineTo(6.5, 11.5)
+            path.lineTo(12.5, 4.5)
+            p.drawPath(path)
+        self._icons = (paint(sheets, "#8f8d89"), paint(tick, "#7bc9a0"))
+        return self._icons
+
+    def _make_copy_button(self, get_text, what):
+        """A small copy-to-clipboard button. Shows a tick for a moment after
+        copying, so it's clear something happened."""
+        copy_icon, done_icon = self._copy_icons()
+        btn = QToolButton()
+        btn.setIcon(copy_icon)
+        btn.setIconSize(QSize(16, 16))
+        btn.setFixedSize(26, 22)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolTip(f"Copy {what}")
+        btn.setStyleSheet(
+            "QToolButton { border: none; background: transparent; "
+            "border-radius: 5px; padding: 2px; }"
+            "QToolButton:hover { background-color: #232326; }"
+        )
+        def do_copy():
+            text = get_text() or ""
+            if not text.strip():
+                return
+            QApplication.clipboard().setText(text)
+            btn.setIcon(done_icon)
+            QTimer.singleShot(1200, lambda: btn.setIcon(copy_icon))
+            if hasattr(self, "status_label"):
+                self.status_label.setText(f"Copied {what} to the clipboard")
+        btn.clicked.connect(do_copy)
+        return btn
 
     def _set_status_pill(self, text, state):
         """Update the header connection pill. `state` is on / off / wait —
@@ -3210,10 +4573,12 @@ class PhotoScribe(QMainWindow):
             self.model_combo.clear()
             self.model_combo.addItems(model_names)
 
-            # Default to gemma3:12b or first model
-            for i, name in enumerate(model_names):
-                if "gemma3:12b" in name or "gemma-3-12b" in name.lower():
-                    self.model_combo.setCurrentIndex(i)
+            # Default to a Gemma 12B if there is one (4, then 3), else the first.
+            for wanted in ("gemma4:12b", "gemma-4-12b", "gemma3:12b", "gemma-3-12b"):
+                hit = next((i for i, n in enumerate(model_names)
+                            if wanted in n.lower()), None)
+                if hit is not None:
+                    self.model_combo.setCurrentIndex(hit)
                     break
 
             n = len(model_names)
@@ -3290,6 +4655,8 @@ class PhotoScribe(QMainWindow):
         # Try to restore progress from a previous session
         self._load_progress(filepaths)
 
+        self._match_gpx()
+
         self._file_loader = None
 
     def _clear_all(self):
@@ -3307,6 +4674,8 @@ class PhotoScribe(QMainWindow):
         # Drop anything we auto-detected for the folder just cleared, so the
         # next batch starts clean instead of inheriting the last one's context.
         self._clear_folder_context()
+        self._clear_looked_up_gps()
+        self._match_gpx()  # resets the track status to "add photos"
         self._current_result_index = -1
         self._refresh_photo_table()
         self._refresh_results_table()
@@ -3318,6 +4687,10 @@ class PhotoScribe(QMainWindow):
         self.detail_caption.clear()
         self.detail_keywords.clear()
         self.kw_count_label.setText("")
+        for box, edit, _, _ in self.post_boxes.values():
+            edit.clear()
+            box.setVisible(False)
+        self.posts_row_widget.setVisible(False)
         self._updating_detail = False
         self.log("Cleared all photos")
 
@@ -3342,13 +4715,8 @@ class PhotoScribe(QMainWindow):
             # Status text
             status_item = QTableWidgetItem(photo.status.capitalize())
             status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-            status_colours = {
-                "pending": "#5f5f66",
-                "processing": "#d1935e",
-                "done": "#7bc9a0",
-                "error": "#e2796a",
-            }
-            status_item.setForeground(QColor(status_colours.get(photo.status, "#5f5f66")))
+            status_item.setForeground(
+                QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
             self.photo_table.setItem(row, 2, status_item)
 
             # Title preview
@@ -3381,8 +4749,8 @@ class PhotoScribe(QMainWindow):
         self.photo_table.setItem(row, 1, item)
         status_item = QTableWidgetItem(photo.status.capitalize())
         status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-        status_colours = {"pending": "#5f5f66", "processing": "#d1935e", "done": "#7bc9a0", "error": "#e2796a"}
-        status_item.setForeground(QColor(status_colours.get(photo.status, "#5f5f66")))
+        status_item.setForeground(
+            QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
         self.photo_table.setItem(row, 2, status_item)
         title_text = photo.metadata.title if photo.metadata else ""
         title_item = QTableWidgetItem(title_text)
@@ -3422,7 +4790,12 @@ class PhotoScribe(QMainWindow):
         if count == 0:
             return
         self.log(f"Regenerating {count} photo{'s' if count != 1 else ''}...")
-        self._start_processing()
+        self._force_paths = {self.photos[i].filepath for i in indices
+                             if 0 <= i < len(self.photos)}
+        try:
+            self._start_processing()
+        finally:
+            self._force_paths = None
 
     def _on_photo_selected(self, row, col, prev_row, prev_col):
         pass  # Could show preview in future
@@ -3472,6 +4845,192 @@ class PhotoScribe(QMainWindow):
             self.gps_lookup_check.setChecked(False)
             self.gps_lookup_check.blockSignals(False)
 
+    def _set_gps_status(self, text, ok=None):
+        colour = {True: "#7bc9a0", False: "#e2796a"}.get(ok, "#9a9aa0")
+        self.gps_status_lbl.setText(text)
+        self.gps_status_lbl.setStyleSheet(f"color: {colour}; font-size: 11px;")
+
+    def _batch_gps_coords(self):
+        """The coordinates in the GPS fields, or None if empty or invalid."""
+        try:
+            lat = float(self.ctx_gps_lat.text().strip())
+            lon = float(self.ctx_gps_lon.text().strip())
+        except ValueError:
+            return None
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+        return None
+
+    def _on_gps_edited(self, _text):
+        self._gps_from_lookup = False
+        lat, lon = self.ctx_gps_lat.text().strip(), self.ctx_gps_lon.text().strip()
+        if not lat and not lon:
+            self._set_gps_status("")
+        elif self._batch_gps_coords():
+            self._set_gps_status("✓", True)
+        elif lat and lon:
+            self._set_gps_status("invalid", False)
+        else:
+            self._set_gps_status("")
+
+    def _on_location_text_edited(self, text):
+        self._gps_debounce_timer.stop()
+        if not self._gps_from_lookup and (
+                self.ctx_gps_lat.text().strip() or self.ctx_gps_lon.text().strip()):
+            return  # typed by hand — leave them alone
+        if not text.strip():
+            self._clear_looked_up_gps()
+        elif self.settings.value("place_lookup_consent", "false") == "true":
+            self._gps_debounce_timer.start()
+
+    def _clear_looked_up_gps(self):
+        if self._gps_from_lookup:
+            self.ctx_gps_lat.clear()
+            self.ctx_gps_lon.clear()
+            self._gps_from_lookup = False
+            self._set_gps_status("")
+
+    def _ensure_place_lookup_consent(self):
+        if self.settings.value("place_lookup_consent", "false") == "true":
+            return True
+        reply = QMessageBox.question(
+            self, "Look Up Coordinates",
+            "This sends the Location text you typed to OpenStreetMap\n"
+            "(nominatim.openstreetmap.org) to find its coordinates.\n"
+            "Nothing else is sent, and never any image data.\n\n"
+            "Once allowed, coordinates are looked up automatically\n"
+            "as you type a location.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+        if reply != QMessageBox.Yes:
+            return False
+        self.settings.setValue("place_lookup_consent", "true")
+        return True
+
+    def _auto_geocode_location(self):
+        place = self.context_fields["ctx_location"].text().strip()
+        if place:
+            self._run_forward_geocode(place)
+
+    def _lookup_gps_from_location(self):
+        """Look up button — always resolves, replacing the coordinates."""
+        place = self.context_fields["ctx_location"].text().strip()
+        if not place:
+            self._set_gps_status("enter a location first", False)
+            return
+        if not self._ensure_place_lookup_consent():
+            return
+        self._run_forward_geocode(place)
+
+    def _run_forward_geocode(self, place):
+        self._set_gps_status("looking up…")
+        self.gps_lookup_btn.setEnabled(False)
+
+        def _worker():
+            coords, matched = forward_geocode_with_fallback(place)
+            self._geocode_done.emit((coords, matched), place)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_geocode_result(self, result, place):
+        self.gps_lookup_btn.setEnabled(True)
+        if place != self.context_fields["ctx_location"].text().strip():
+            return  # the location changed while this was in flight
+        coords, matched = result
+        if coords:
+            self.ctx_gps_lat.setText(f"{coords[0]:.6f}")
+            self.ctx_gps_lon.setText(f"{coords[1]:.6f}")
+            self._gps_from_lookup = True
+            if matched.lower() == ", ".join(
+                    x.strip() for x in place.split(",") if x.strip()).lower():
+                self._set_gps_status("✓ found", True)
+            else:
+                self._set_gps_status(f"✓ nearest: {matched}", True)
+        else:
+            self._set_gps_status("not found — try a nearby town", False)
+
+    # ── GPX tracks ──
+
+    def _load_gpx(self):
+        paths, _ = QFileDialog.getOpenFileNames(
+            self, "Load GPS Track", "", "GPS tracks (*.gpx);;All files (*)")
+        if not paths:
+            return
+        points, failed = [], []
+        for path in paths:
+            try:
+                points.extend(parse_gpx(path))
+            except Exception as e:
+                failed.append(os.path.basename(path))
+                self.log(f"Could not read {os.path.basename(path)}: {e}")
+        if not points:
+            QMessageBox.warning(
+                self, "No Track Points",
+                "No timestamped track points were found in the selected "
+                "file(s). PhotoScribe needs a recorded track (trkpt with "
+                "time), not just waypoints or a planned route.")
+            return
+        self._gpx_points = sorted(points)
+        self._gpx_files = [os.path.basename(x) for x in paths if
+                           os.path.basename(x) not in failed]
+        first = _datetime.fromtimestamp(self._gpx_points[0][0])
+        last = _datetime.fromtimestamp(self._gpx_points[-1][0])
+        self.log(f"Loaded GPS track: {len(self._gpx_points):,} points, "
+                 f"{first:%d %b %Y %H:%M} to {last:%d %b %Y %H:%M} "
+                 f"(this computer's time)")
+        self.gpx_clear_btn.setVisible(True)
+        self._match_gpx()
+
+    def _clear_gpx(self):
+        self._gpx_points, self._gpx_files = [], []
+        self._gpx_match_seq += 1  # drop any match still running
+        for p in self.photos:
+            p.gpx_coords = None
+        self.gpx_status_lbl.setText("")
+        self.gpx_clear_btn.setVisible(False)
+        self.log("Cleared GPS track")
+
+    def _match_gpx(self, *_):
+        """Match every loaded photo against the track, off the GUI thread."""
+        if not self._gpx_points:
+            return
+        names = ", ".join(self._gpx_files) or "track"
+        if not self.photos:
+            self.gpx_status_lbl.setText(f"{names} · add photos to match")
+            return
+        self._gpx_match_seq += 1
+        run_id = self._gpx_match_seq
+        points = self._gpx_points
+        offset = self.gpx_offset_combo.currentData()
+        paths = [p.filepath for p in self.photos]
+        self.gpx_status_lbl.setText(f"{names} · matching…")
+
+        def _worker():
+            times = read_capture_times(paths)
+            result = {}
+            for path in paths:
+                dto, file_offset = times.get(_path_key(path), ("", ""))
+                t = photo_epoch(dto, file_offset, offset)
+                result[path] = match_track(points, t) if t is not None else None
+            self._gpx_matched.emit(run_id, result)
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_gpx_matches(self, run_id, result):
+        if run_id != self._gpx_match_seq:
+            return  # superseded by a newer match or a cleared track
+        matched = 0
+        for p in self.photos:
+            if p.filepath in result:
+                p.gpx_coords = result[p.filepath]
+                matched += p.gpx_coords is not None
+        considered = sum(1 for p in self.photos if p.filepath in result)
+        names = ", ".join(self._gpx_files) or "track"
+        self.gpx_status_lbl.setText(
+            f"{names} · matched {matched} of {considered} photos")
+        self.log(f"GPS track: matched {matched} of {considered} photos")
+        if considered and not matched:
+            self.log("  No photo times fall inside the track. If the camera "
+                     "clock is set to a different time zone from this "
+                     "computer, choose it under Camera clock.")
+
     def _on_folder_context_toggled(self, state):
         """Handle folder context checkbox toggle."""
         if not state:
@@ -3518,36 +5077,13 @@ class PhotoScribe(QMainWindow):
                 self._apply_folder_context(ctx)
                 self._apply_folder_presets(ctx.raw_folder)
 
-        # EXIF date fallback
-        if self.exif_date_fallback_check.isChecked():
-            datetime_field = self.context_fields["ctx_datetime"]
-            if not datetime_field.text():
-                for fp in filepaths[:3]:
-                    exif_date = read_exif_date(fp)
-                    if exif_date:
-                        datetime_field.setText(exif_date)
-                        self.log(f"EXIF date fallback: {exif_date}")
-                        break
-
-        # GPS reverse-geocode (opt-in, makes external request)
-        if self.gps_lookup_check.isChecked():
-            location_field = self.context_fields["ctx_location"]
-            if not location_field.text() or self.gps_overwrite_check.isChecked():
-                for fp in filepaths[:5]:
-                    coords = read_gps_coordinates(fp)
-                    if coords:
-                        place = reverse_geocode(coords[0], coords[1])
-                        if place:
-                            location_field.setText(place)
-                            self.log(f"GPS location: {place}")
-                            break
-        # NOTE: the location is deliberately NOT auto-filled into the shared
-        # Location field here. It is resolved per photo at generation time
-        # (see OllamaWorker._build_prompt), so that enabling the option after
-        # loading takes effect, Regenerate picks it up, and a folder spanning
-        # several places tags each photo with its own location rather than
-        # pinning the whole batch to whichever file happened to be scanned.
-        # Anything typed into the Location field still overrides everything.
+        # NOTE: neither the location nor the capture date is auto-filled into
+        # the shared context fields here. Both are resolved per photo at
+        # generation time (see OllamaWorker._build_prompt), so that enabling
+        # either option after loading takes effect, Regenerate picks it up, and
+        # a folder spanning several places or several hours tags each photo
+        # with its own rather than pinning the batch to whichever file happened
+        # to be scanned first. Anything typed into those fields still overrides.
 
     # ── Folder presets ──
 
@@ -3641,6 +5177,10 @@ class PhotoScribe(QMainWindow):
         first_dir = os.path.dirname(self.photos[0].filepath)
         return os.path.join(first_dir, self._PROGRESS_FILENAME)
 
+    # Lets "Add to existing" recognise its own text after a restart
+    _TEXT_HISTORY = ("title_base", "title_written",
+                     "caption_base", "caption_written")
+
     def _save_progress(self):
         """Save current processing state to a JSON file for resume."""
         progress_file = self._get_progress_filepath()
@@ -3654,6 +5194,10 @@ class PhotoScribe(QMainWindow):
                     "title": photo.metadata.title,
                     "caption": photo.metadata.caption,
                     "keywords": photo.metadata.keywords,
+                    "posts": getattr(photo.metadata, "posts", {}) or {},
+                    **{k: getattr(photo.metadata, k)
+                       for k in self._TEXT_HISTORY},
+                    "skipped_fields": photo.metadata.skipped_fields,
                 }
             if photo.error_msg:
                 entry["error_msg"] = photo.error_msg
@@ -3691,6 +5235,9 @@ class PhotoScribe(QMainWindow):
                         title=meta.get("title", ""),
                         caption=meta.get("caption", ""),
                         keywords=meta.get("keywords", []),
+                        posts=dict(meta.get("posts") or {}),
+                        skipped_fields=list(meta.get("skipped_fields") or []),
+                        **{k: meta.get(k) or "" for k in self._TEXT_HISTORY},
                     )
                     photo.status = "done"
                     restored += 1
@@ -3749,6 +5296,13 @@ class PhotoScribe(QMainWindow):
             self.status_label.setText("No model selected — click Refresh to connect")
             return
 
+        if not (self.generate_title_check.isChecked()
+                or self.generate_caption_check.isChecked()
+                or self.generate_keywords_check.isChecked()):
+            self.status_label.setText(
+                "Nothing to generate — tick Title, Caption or Keywords in Settings")
+            return
+
         pending = [p for p in self.photos if p.status != "done"]
         if not pending:
             self.status_label.setText("All photos already processed")
@@ -3765,33 +5319,11 @@ class PhotoScribe(QMainWindow):
         # Headroom matters more than it looks: a reasoning model that ignores
         # the "no thinking" flag can spend 1000+ tokens before writing any
         # JSON, and a short ceiling truncates the answer mid-object.
-        max_tokens_map = {0: 2048, 1: 4096, 2: 8192}
-        image_size_map = {0: 512, 1: 1024, 2: 2048}
-        self.worker = OllamaWorker(
-            photos=self.photos,
-            model=self.model_combo.currentText(),
-            prompt=self.prompt_edit.toPlainText(),
-            context=self._get_context_string(),
-            ollama_url=self.ollama_url.text().rstrip("/"),
-            api_key=self.api_key_edit.text() or os.environ.get("OPENAI_API_KEY"),
-            keywords_list=self._get_keywords_list(),
-            backend=getattr(self, "backend", "ollama"),
-            max_tokens=max_tokens_map.get(self.response_length_combo.currentIndex(), 512),
-            describe_people=self.describe_people_check.isChecked(),
-            use_face_tags=self.face_tags_check.isChecked(),
-            timeout=self.timeout_spinbox.value(),
-            image_size=image_size_map.get(self.image_size_combo.currentIndex(), 1024),
-            skip_existing=self.skip_existing_check.isChecked(),
-            gps_lookup=self.gps_lookup_check.isChecked(),
-            prompt_skills=self._prompt_skills,
-            has_manual_location=bool(self.context_fields["ctx_location"].text().strip()),
-            generate_title=self.generate_title_check.isChecked(),
-            generate_caption=self.generate_caption_check.isChecked(),
-            generate_keywords=self.generate_keywords_check.isChecked(),
-            exif_date=self.exif_date_fallback_check.isChecked(),
-            has_manual_date=bool(
-                self.context_fields["ctx_datetime"].text().strip()),
-        )
+        # Posts are only written during the batch when asked to; otherwise
+        # they're written per photo from Results, where they're wanted.
+        batch_posts = (self._selected_post_targets()
+                       if self.batch_posts_check.isChecked() else [])
+        self.worker = OllamaWorker(**self._worker_settings(post_targets=batch_posts))
         self.worker.progress.connect(self._on_progress)
         self.worker.result.connect(self._on_result)
         self.worker.finished_all.connect(self._on_finished)
@@ -3825,8 +5357,11 @@ class PhotoScribe(QMainWindow):
             return
         self.photos[index].status = status
         self._update_photo_row(index)
+        if status == "skipped":
+            # Not part of the ETA: nothing was sent to the model
+            self._gen_total = max(getattr(self, "_gen_total", 1) - 1, 0)
         self.progress_bar.setValue(
-            sum(1 for p in self.photos if p.status in ("done", "error"))
+            sum(1 for p in self.photos if p.status in ("done", "error", "skipped"))
         )
 
     def _on_result(self, index, result):
@@ -3843,7 +5378,7 @@ class PhotoScribe(QMainWindow):
 
         self._update_photo_row(index)
         self.progress_bar.setValue(
-            sum(1 for p in self.photos if p.status in ("done", "error"))
+            sum(1 for p in self.photos if p.status in ("done", "error", "skipped"))
         )
 
         # Live ETA based on average time per processed photo
@@ -3864,6 +5399,7 @@ class PhotoScribe(QMainWindow):
 
         done = sum(1 for p in self.photos if p.status == "done")
         errors = sum(1 for p in self.photos if p.status == "error")
+        skipped = sum(1 for p in self.photos if p.status == "skipped")
 
         # Batch timing (from the worker)
         timing = ""
@@ -3872,7 +5408,10 @@ class PhotoScribe(QMainWindow):
             avg_t = self.worker.batch_avg_time
             timing = f" in {total_t:.1f}s (avg {avg_t:.1f}s)"
 
-        self.status_label.setText(f"Finished: {done} processed, {errors} errors")
+        self.status_label.setText(
+            f"Finished: {done} processed, "
+            + (f"{skipped} skipped, " if skipped else "")
+            + f"{errors} errors")
         if timing:
             total_photos = len(self.photos)
             self.photo_count_label.setText(
@@ -3950,14 +5489,29 @@ class PhotoScribe(QMainWindow):
             "color: #7e7c78; font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
-        t_kept = getattr(photo.metadata, "title_kept", False)
-        c_kept = getattr(photo.metadata, "caption_kept", False)
-        self.detail_title_label.setText("TITLE · KEPT (already on file)" if t_kept else "TITLE")
-        self.detail_title_label.setStyleSheet(kept_style if t_kept else plain_style)
-        self.detail_caption_label.setText("CAPTION · KEPT (already on file)" if c_kept else "CAPTION")
-        self.detail_caption_label.setStyleSheet(kept_style if c_kept else plain_style)
+        for name, label in (("title", self.detail_title_label),
+                            ("caption", self.detail_caption_label)):
+            base = " ".join(getattr(photo.metadata, name + "_base").split())
+            note = ""
+            if getattr(photo.metadata, name + "_kept"):
+                note = " · KEPT (already on file)"
+            elif base and self._text_mode(name) == "add":
+                shown = base if len(base) <= 30 else base[:30] + "…"
+                note = f" · GOES AFTER “{shown}”"
+            label.setText(name.upper() + note)
+            label.setStyleSheet(kept_style if note else plain_style)
         kw_count = len(photo.metadata.keywords)
         self.kw_count_label.setText(f"{kw_count} keyword{'s' if kw_count != 1 else ''}")
+        posts = getattr(photo.metadata, "posts", None) or {}
+        for pid, (box, edit, _, _) in self.post_boxes.items():
+            text = posts.get(pid, "")
+            edit.setPlainText(text)
+            box.setVisible(bool(text))
+            self._update_post_count(pid)
+        # The header row carries the Write posts button, so it shows for any
+        # photo on screen, whether or not it has posts yet.
+        self.posts_row_widget.setVisible(True)
+        self._update_write_posts_btn()
         self._updating_detail = False
 
     def _load_preview(self, filepath: str):
@@ -4009,6 +5563,35 @@ class PhotoScribe(QMainWindow):
         kw_count = len(photo.metadata.keywords)
         self.kw_count_label.setText(f"{kw_count} keyword{'s' if kw_count != 1 else ''}")
 
+    def _on_post_edited(self):
+        """Sync edits in the post boxes back to the photo, and recount."""
+        for pid in self.post_boxes:
+            self._update_post_count(pid)
+        if self._updating_detail:
+            return
+        completed = self._get_completed_photos()
+        if self._current_result_index < 0 or self._current_result_index >= len(completed):
+            return
+        photo = completed[self._current_result_index]
+        for pid, (box, edit, _, _) in self.post_boxes.items():
+            # isHidden, not isVisible: the latter is False whenever the Results
+            # tab isn't the one on screen, which would silently drop edits.
+            if not box.isHidden():
+                photo.metadata.posts[pid] = edit.toPlainText()
+
+    def _update_post_count(self, pid):
+        """Character count under a post, red once it's over the platform limit."""
+        _, edit, count, _ = self.post_boxes[pid]
+        n = len(edit.toPlainText())
+        limit = POST_TARGET_LIMITS.get(pid)
+        if limit:
+            count.setText(f"{n} / {limit}")
+            colour = "#e2796a" if n > limit else "#5f5f66"
+        else:
+            count.setText(f"{n} characters")
+            colour = "#5f5f66"
+        count.setStyleSheet(f"color: {colour}; font-size: 11px; border: none;")
+
     def _results_prev(self):
         completed = self._get_completed_photos()
         if not completed:
@@ -4051,14 +5634,27 @@ class PhotoScribe(QMainWindow):
         if use_sidecar and raw_count:
             sidecar_note = f"\nRAW files ({raw_count}): metadata written to XMP sidecar."
 
+        from_track = sum(1 for p in completed if p.gpx_coords)
+        batch_gps = self._batch_gps_coords()
+        gps_note = ""
+        if from_track or batch_gps:
+            parts = []
+            if from_track:
+                parts.append(f"{from_track} from the GPS track")
+            if batch_gps and len(completed) > from_track:
+                parts.append(f"{len(completed) - from_track} from the GPS field")
+            gps_note = ("\nGPS: " + ", ".join(parts)
+                        + " (photos that already have GPS keep it).")
+
         if not auto:
             reply = QMessageBox.question(
                 self, "Write Metadata",
                 f"Write metadata to {len(completed)} file(s)?\n\n"
                 f"{'Backup files will be created.' if self.backup_check.isChecked() else 'WARNING: No backup will be created!'}\n"
                 f"{'Keywords will be appended to existing.' if self.append_keywords_check.isChecked() else 'Keywords will replace existing.'}\n"
-                f"{'Title/caption will be skipped if already present.' if self.skip_existing_check.isChecked() else 'Title/caption will be overwritten.'}"
-                f"{sidecar_note}",
+                f"Existing titles: {self.text_mode_combos['title'].currentText().lower()}.\n"
+                f"Existing captions: {self.text_mode_combos['caption'].currentText().lower()}."
+                f"{sidecar_note}{gps_note}",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.Yes
             )
@@ -4075,13 +5671,24 @@ class PhotoScribe(QMainWindow):
         self.status_label.setText("Writing metadata...")
         self.write_btn.setEnabled(False)
 
+        # Per-photo coordinates: a track match first, then the GPS fields.
+        # Photos that already carry GPS keep theirs (checked at write time).
+        batch_coords = self._batch_gps_coords()
+        gps_by_file = {}
+        for p in completed:
+            coords = p.gpx_coords or batch_coords
+            if coords:
+                gps_by_file[p.filepath] = coords
+
         self._write_worker = MetadataWriteWorker(
             items=items,
             backup=self.backup_check.isChecked(),
             append_keywords=self.append_keywords_check.isChecked(),
-            skip_existing=self.skip_existing_check.isChecked(),
+            title_mode=self._text_mode("title"),
+            caption_mode=self._text_mode("caption"),
             use_sidecar=use_sidecar,
             adobe_naming=adobe_naming,
+            gps_by_file=gps_by_file,
         )
         self._write_worker.progress.connect(self._on_write_progress)
         self._write_worker.file_done.connect(self._on_write_file_done)
@@ -4093,7 +5700,9 @@ class PhotoScribe(QMainWindow):
 
     def _on_write_file_done(self, filename, success, error_msg):
         if success:
-            self.log(f"Wrote metadata: {filename}")
+            # On success the third value carries any ExifTool warnings.
+            note = f" (note: {error_msg})" if error_msg else ""
+            self.log(f"Wrote metadata: {filename}{note}")
         else:
             self.log(f"Error writing {filename}: {error_msg}")
 
@@ -4133,17 +5742,23 @@ class PhotoScribe(QMainWindow):
             return
 
         import csv
+        # A column per platform that any exported photo actually has a post for.
+        post_cols = [pid for pid in POST_TARGET_IDS
+                     if any((getattr(p.metadata, "posts", None) or {}).get(pid)
+                            for p in completed)]
         with open(path, "w", newline="", encoding="utf-8") as f:
             writer = csv.writer(f)
-            writer.writerow(["Filename", "Filepath", "Title", "Caption", "Keywords"])
+            writer.writerow(["Filename", "Filepath", "Title", "Caption", "Keywords"]
+                            + [f"Post: {POST_TARGET_LABELS[pid]}" for pid in post_cols])
             for photo in completed:
+                posts = getattr(photo.metadata, "posts", None) or {}
                 writer.writerow([
                     photo.filename,
                     photo.filepath,
                     photo.metadata.title,
                     photo.metadata.caption,
                     "; ".join(photo.metadata.keywords),
-                ])
+                ] + [posts.get(pid, "") for pid in post_cols])
         self.log(f"Exported CSV: {path}")
         self.status_label.setText(f"CSV exported to {path}")
 
@@ -4208,10 +5823,20 @@ class PhotoScribe(QMainWindow):
                 photo = by_filename[filename]
 
             if photo:
+                posts = {}
+                for pid in POST_TARGET_IDS:
+                    val = (row.get(f"Post: {POST_TARGET_LABELS[pid]}") or "").strip()
+                    if val:
+                        posts[pid] = val
                 photo.metadata = PhotoMetadata(
                     title=title,
                     caption=caption,
                     keywords=keywords,
+                    posts=posts,
+                    skipped_fields=list(
+                        getattr(photo.metadata, "skipped_fields", [])),
+                    **{k: getattr(photo.metadata, k, "")
+                       for k in self._TEXT_HISTORY},
                 )
                 photo.status = "done"
                 matched += 1
@@ -4534,7 +6159,7 @@ class PhotoScribe(QMainWindow):
 
         # NVIDIA GPU
         try:
-            result = subprocess.run( #
+            result = _run(
                 ["nvidia-smi", "--query-gpu=name,memory.total",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=10
@@ -4645,17 +6270,19 @@ class PhotoScribe(QMainWindow):
 
         return info
 
-    _RECOMMENDED_MODELS = [
-        {"model": "gemma3:27b", "lm_studio": "gemma-3-27b-it",
-         "desc": "Gemma 3 27B — best quality", "size": "~17GB VRAM",
-         "pull": "ollama pull gemma3:27b"},
-        {"model": "gemma3:12b", "lm_studio": "gemma-3-12b-it",
-         "desc": "Gemma 3 12B — great quality/speed balance", "size": "~8GB VRAM",
-         "pull": "ollama pull gemma3:12b"},
-        {"model": "gemma3:4b", "lm_studio": "gemma-3-4b-it",
-         "desc": "Gemma 3 4B — lightweight, still solid", "size": "~3GB VRAM",
-         "pull": "ollama pull gemma3:4b"}
-    ]
+    # Gemma 4 lineup, sizes as listed in Ollama's library (QAT builds, which
+    # hold up best at 4-bit). Every Gemma 4 model reads images, and every one
+    # is a reasoning model — handled by switching reasoning off per request.
+    _GEMMA4 = {
+        "e2b": {"model": "gemma4:e2b-it-qat", "lm_studio": "gemma-4-e2b",
+                "desc": "Gemma 4 E2B", "size": "~4.3GB download"},
+        "e4b": {"model": "gemma4:e4b-it-qat", "lm_studio": "gemma-4-e4b",
+                "desc": "Gemma 4 E4B", "size": "~6.1GB download"},
+        "12b": {"model": "gemma4:12b-it-qat", "lm_studio": "gemma-4-12b",
+                "desc": "Gemma 4 12B", "size": "~7.2GB download"},
+        "26b": {"model": "gemma4:26b-a4b-it-qat", "lm_studio": "gemma-4-26b-a4b",
+                "desc": "Gemma 4 26B-A4B", "size": "~16GB download"},
+    }
 
     def _show_remote_model_suggestions(self):
         """Show a dialog with general model suggestions for a remote server."""
@@ -4667,16 +6294,17 @@ class PhotoScribe(QMainWindow):
         # Create a detailed layout for the message box
         grid = QGridLayout()
         grid.setSpacing(10)
-        for i, rec in enumerate(self._RECOMMENDED_MODELS):
+        for i, rec in enumerate(reversed(self._GEMMA4.values())):
+            pull_cmd = f"ollama pull {rec['model']}"
             label = QLabel(f"<b>{rec['desc']}</b><br><span style='color:#888;'>{rec['size']}</span>")
             grid.addWidget(label, i, 0)
 
             pull_btn = QPushButton(f"Pull {rec['model']}")
-            pull_btn.clicked.connect(lambda _, cmd=rec['pull']: self._pull_model(cmd))
+            pull_btn.clicked.connect(lambda _, cmd=pull_cmd: self._pull_model(cmd))
             grid.addWidget(pull_btn, i, 1)
 
             copy_btn = QPushButton("Copy Command")
-            copy_btn.clicked.connect(lambda _, cmd=rec['pull']: QApplication.clipboard().setText(cmd))
+            copy_btn.clicked.connect(lambda _, cmd=pull_cmd: QApplication.clipboard().setText(cmd))
             grid.addWidget(copy_btn, i, 2)
 
         # The standard QMessageBox doesn't support custom layouts well, so we
@@ -4688,19 +6316,52 @@ class PhotoScribe(QMainWindow):
         msg.exec()
 
     def _get_model_recommendation(self, info: dict) -> dict:
-        """Recommend best model based on hardware."""
-        vram = info.get("vram_mb") or 0
-        ram = info.get("ram_mb") or 0
-        effective = vram if vram > 0 else ram
+        """Recommend a model that fits with room to spare.
 
-        if effective >= 28000:
-            return self._RECOMMENDED_MODELS[0]
-        elif effective >= 14000:
-            return self._RECOMMENDED_MODELS[1]
-        elif effective >= 6000:
-            return self._RECOMMENDED_MODELS[2]
+        The old rule counted 70% of a Mac's memory as usable, which ignored
+        everything else running (Lightroom, a browser). A model that only just
+        fits gets read back from disk as it generates: on a 32GB M2 Max a 27B
+        and a 26B-A4B both ran at 3-6 tokens a second, against 14-19 for one
+        that fitted. So size by total memory with generous headroom."""
+        ram_gb = (info.get("ram_mb") or 0) / 1024
+        vram_gb = (info.get("vram_mb") or 0) / 1024
+        platform = info.get("platform") or ""
+
+        if platform == "apple_silicon":
+            # Unified memory is shared with the OS and every open app.
+            if ram_gb >= 46:
+                key, why = "26b", ("A mixture-of-experts model: 26B of knowledge, "
+                                   "but only about 4B used per word, so it runs "
+                                   "much faster than its size suggests.")
+            elif ram_gb >= 23:
+                key, why = "12b", ("Good captions, and small enough to stay in "
+                                   "memory alongside Lightroom and a browser.")
+            elif ram_gb >= 14:
+                key, why = "e4b", "Fits comfortably alongside your other apps."
+            else:
+                key, why = "e2b", "The smallest option; leaves room for the system."
+        elif vram_gb > 0:
+            # A discrete card holds the model on its own, but needs a couple of
+            # GB spare for the image and working memory.
+            if vram_gb >= 20:
+                key, why = "26b", ("Fits in your graphics memory with room to spare, "
+                                   "and only about 4B of it is used per word.")
+            elif vram_gb >= 10:
+                key, why = "12b", "Fits in your graphics memory with room to spare."
+            elif vram_gb >= 7.5:
+                # E4B is 6.1GB, so a 6GB card can't hold it with any room.
+                key, why = "e4b", "Fits in your graphics memory."
+            else:
+                key, why = "e2b", "The smallest option, for limited graphics memory."
         else:
-            return self._RECOMMENDED_MODELS[2]
+            # No usable GPU: it runs on the processor, where size costs most.
+            key = "e4b" if ram_gb >= 16 else "e2b"
+            why = ("Running on the processor is slow at any size, so a small "
+                   "model keeps it bearable.")
+        rec = dict(self._GEMMA4[key])
+        rec["why"] = why
+        rec["pull"] = f"ollama pull {rec['model']}"
+        return rec
 
     def _recommend_model(self):
         """Detect hardware and show recommendation."""
@@ -4714,9 +6375,11 @@ class PhotoScribe(QMainWindow):
 
         hw_lines = []
         if info["gpu_name"]:
-            hw_lines.append(f"GPU: {str(info['gpu_name'])}")
-        if info["vram_mb"]:
-            hw_lines.append(f"VRAM: {float(info['vram_mb']) / 1024:.1f} GB")
+            hw_lines.append(f"GPU: {info['gpu_name']}")
+        # On Apple Silicon "VRAM" is only an estimate carved out of shared
+        # memory, and the recommendation no longer uses it, so don't show it.
+        if info["vram_mb"] and info.get("platform") != "apple_silicon":
+            hw_lines.append(f"VRAM: {info['vram_mb'] / 1024:.1f} GB")
         if info["ram_mb"]:
             hw_lines.append(f"System RAM: {float(info['ram_mb']) / 1024:.1f} GB")
         if not info["gpu_name"]:
@@ -4733,17 +6396,22 @@ class PhotoScribe(QMainWindow):
 
         if self.backend == "openai":
             # LM Studio user
+            # MLX is Apple Silicon's native format in LM Studio; elsewhere a
+            # 4-bit GGUF build (QAT where offered) is the right choice.
+            build = ("Choose an MLX build, the native format for Apple Silicon "
+                     "(QAT or 4-bit)."
+                     if info.get("platform") == "apple_silicon" else
+                     "Choose a QAT or Q4_K_M build.")
             msg.setInformativeText(
-                f"Recommended: {rec['desc']}\n{rec['size'].replace('VRAM', 'download')}\n\n"
+                f"Recommended: {rec['desc']}\n{rec['size']}\n{rec['why']}\n\n"
                 f"In LM Studio, go to the Discover tab and search for:\n"
-                f"  {rec['lm_studio']}\n\n"
-                f"Download a Q4_K_M quantized version for best results."
+                f"  {rec['lm_studio']}\n\n{build}"
             )
             msg.addButton("OK", QMessageBox.AcceptRole)
         else:
             # Ollama user
             msg.setInformativeText(
-                f"Recommended: {rec['desc']}\n{rec['size'].replace('VRAM', 'download')}\n\n"
+                f"Recommended: {rec['desc']}\n{rec['size']}\n{rec['why']}\n\n"
                 f"Command: {rec['pull']}\n\n"
                 f"Click 'Pull Model' to download now, or 'Copy Command' to run manually."
             )
@@ -4864,6 +6532,10 @@ class PhotoScribe(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("PhotoScribe")
+    # Matches photoscribe.desktop (written by install.sh), so Linux docks
+    # show the PhotoScribe icon for the window rather than a generic one.
+    app.setDesktopFileName("photoscribe")
     app.setStyle("Fusion")
 
     # The theme is set in PhotoScribe's constructor via _load_settings -> _apply_theme.
@@ -4888,7 +6560,7 @@ def _load_stylesheet(filename):
     """Load a QSS file from the application directory."""
     try:
         path = _get_resource_path(filename)
-        with open(path, "r") as f:
+        with open(path, "r", encoding="utf-8") as f:
             return f.read()
     except FileNotFoundError:
         print(f"Warning: {filename} not found.", file=sys.stderr)
@@ -4896,6 +6568,7 @@ def _load_stylesheet(filename):
 
 PhotoScribe._dark_stylesheet = _load_stylesheet("style.qss")
 PhotoScribe._light_stylesheet = _load_stylesheet("style_light.qss")
+STYLESHEET = PhotoScribe._dark_stylesheet  # the name upstream (and its tests) use
 
 dark_palette = QPalette()
 dark_palette.setColor(QPalette.Window, QColor("#1a1a1e"))
@@ -4929,13 +6602,16 @@ PhotoScribe._light_palette = light_palette
 def _apply_theme(self):
     """Apply the current theme (light or dark) to the application."""
     app = QApplication.instance()
-    if self.current_theme == "light":
-        app.setPalette(self._light_palette)
-        app.setStyleSheet(self._light_stylesheet)
+    light = self.current_theme == "light"
+    stylesheet = self._light_stylesheet if light else self._dark_stylesheet
+    # Setting an app-wide stylesheet restyles every widget, so only do it when
+    # it changes (main() has already applied the dark one).
+    if app.styleSheet() != stylesheet:
+        app.setPalette(self._light_palette if light else self._dark_palette)
+        app.setStyleSheet(stylesheet)
+    if light:
         self._set_button_icon(self.toggle_theme_btn, "Dark Theme", "weather-clear-night", "🌙")
-    else: # dark
-        app.setPalette(self._dark_palette)
-        app.setStyleSheet(self._dark_stylesheet)
+    else:
         self._set_button_icon(self.toggle_theme_btn, "Light Theme", "weather-clear", "☀️")
 
 # Monkey-patch the method into the class
