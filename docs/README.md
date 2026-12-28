@@ -9,7 +9,7 @@ For contributors and maintainers of this fork. To install and use the app, read 
 | [Decisions](decisions.md) | Why the design is the way it is, and what each choice costs |
 | [Development](development.md) | Setup, tests, builds, releases and merging from upstream |
 
-The documents describe version 1.8.5.3. [CHANGELOG.md](../CHANGELOG.md) holds the version history, and [CONTRIBUTING.md](../CONTRIBUTING.md) the contribution rules.
+The documents describe version 1.8.5.4. [CHANGELOG.md](../CHANGELOG.md) holds the version history, and [CONTRIBUTING.md](../CONTRIBUTING.md) the contribution rules.
 
 ## The fork
 

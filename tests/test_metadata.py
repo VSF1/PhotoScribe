@@ -1246,7 +1246,7 @@ class TestOutputsUI:
         edit, count = w.post_boxes["threads_bluesky"][1], w.post_boxes["threads_bluesky"][2]
         edit.setPlainText("x" * 301)
         assert count.text() == "301 / 300"
-        assert "#e2796a" in count.styleSheet()
+        assert count.property("tone") == "bad"
 
     def test_copy_button_copies(self, qapp, monkeypatch, tmp_path):
         from PySide6.QtWidgets import QApplication

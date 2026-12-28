@@ -129,6 +129,7 @@ QLineEdit:focus, QTextEdit:focus, QPlainTextEdit:focus {
     border-color: #e8a23a;
 }
 QTableWidget {
+    alternate-background-color: #1f1f23;
     background-color: #1e1e22;
     border: 1px solid #2a2a30;
     border-radius: 6px;
@@ -231,7 +232,7 @@ QSplitter::handle:hover {
     background-color: #e8a23a;
 }
 QLabel#statusLabel {
-    color: #888;
+    color: #8f8d89;
     font-size: 11px;
 }
 DropZone {
@@ -255,11 +256,11 @@ QLabel#dropIcon {
     padding: 8px;
 }
 QLabel#dropFormats {
-    color: #56545a;
+    color: #8f8d89;
     font-size: 11px;
 }
 QLabel#dropLabel {
-    color: #666;
+    color: #8f8d89;
     font-size: 15px;
     font-weight: 300;
 }
@@ -272,7 +273,89 @@ QLabel#titleLabel {
 }
 QLabel#subtitleLabel {
     font-size: 11px;
-    color: #666;
+    color: #8f8d89;
     font-weight: 400;
     letter-spacing: 1px;
+}
+QLabel#detailPreview {
+    background-color: #17171a;
+    border: 1px solid #2a2a2f;
+    border-radius: 6px;
+    color: #8f8d89;
+    font-size: 12px;
+}
+QToolButton#copyButton {
+    border: none;
+    background: transparent;
+    border-radius: 5px;
+    padding: 2px;
+}
+QToolButton#copyButton:hover {
+    background-color: #2a2a30;
+}
+/* Text by meaning: see set_tone() */
+*[tone="muted"] {
+    color: #8f8d89;
+}
+*[tone="hint"] {
+    color: #8f8d89;
+}
+*[tone="accent"] {
+    color: #d1935e;
+}
+*[tone="good"] {
+    color: #7bc9a0;
+}
+*[tone="bad"] {
+    color: #e2796a;
+}
+*[tone]:disabled {
+    color: #5f5f66;
+}
+QLabel#cardHint {
+    color: #8f8d89;
+    font-size: 11px;
+}
+QLabel#statusDot {
+    border-radius: 6px;
+    background-color: #8f8d89;
+}
+QLabel#statusDot[status="processing"] {
+    background-color: #d1935e;
+}
+QLabel#statusDot[status="done"] {
+    background-color: #7bc9a0;
+}
+QLabel#statusDot[status="skipped"] {
+    background-color: #6f8fa8;
+}
+QLabel#statusDot[status="error"] {
+    background-color: #e2796a;
+}
+QLabel#statusPill {
+    background-color: #16241d;
+    border: 1px solid #2c5a4d;
+    color: #7bc9a0;
+    border-radius: 11px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+QLabel#statusPill[state="off"] {
+    background-color: #2b1614;
+    border: 1px solid #4a2723;
+    color: #e2796a;
+}
+QLabel#statusPill[state="wait"] {
+    background-color: #201a15;
+    border: 1px solid #3d3128;
+    color: #d1935e;
+}
+QPushButton#writeBtn:disabled {
+    background-color: #1a4029;
+    color: #888;
+}
+QPushButton#dangerBtn:disabled {
+    background-color: #4a211c;
+    color: #888;
 }

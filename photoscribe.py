@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.3"
+APP_VERSION = "1.8.5.4"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -852,6 +852,47 @@ def load_prompt_skills(skills_dir="prompt_skills", log=None):
             except Exception as e:
                 log(f"Could not load prompt skill '{filename}': {e}")
     return skills
+
+
+def find_models(url, api_key=""):
+    """Ask the server at url for its models, then the usual local addresses
+    if it has none. Slow when nothing answers, so not for the UI thread.
+    Returns (model names, backend name, address that answered)."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+    def _probe(probe_url):
+        """Try Ollama then OpenAI-compatible API at probe_url."""
+        # Ollama
+        try:
+            resp = requests.get(f"{probe_url}/api/tags", timeout=3, headers=headers)
+            resp.raise_for_status()
+            names = [m["name"] for m in resp.json().get("models", [])]
+            if names:
+                return names, "Ollama"
+        except Exception:
+            pass
+        # OpenAI-compatible (LM Studio, Jan, etc.)
+        try:
+            resp = requests.get(f"{probe_url}/v1/models", timeout=3, headers=headers)
+            resp.raise_for_status()
+            SKIP = ("embed", "rerank", "whisper", "tts", "dall-e")
+            names = [
+                m["id"] for m in resp.json().get("data", [])
+                if isinstance(m, dict)
+                and not any(s in m["id"].lower() for s in SKIP)
+            ]
+            if names:
+                return names, "LM Studio"
+        except Exception:
+            pass
+        return [], ""
+
+    fallbacks = ["http://localhost:1234", "http://localhost:11434"]
+    for candidate in [url] + [f for f in fallbacks if f != url]:
+        names, label = _probe(candidate)
+        if names:
+            return names, label, candidate
+    return [], "", url
 
 
 # ─────────────────────────────────────────────────────────
@@ -2804,17 +2845,27 @@ class ComboBox(QComboBox):
         painter.end()
 
 
+def set_tone(widget, tone):
+    """Colour a widget's text by meaning: muted, hint, accent, good or bad.
+    The colours are in the theme files, so they suit light and dark."""
+    if widget.property("tone") != tone:
+        widget.setProperty("tone", tone)
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+
 # ─────────────────────────────────────────────────────────
 # Status indicator widget
 # ─────────────────────────────────────────────────────────
 
 class StatusDot(QLabel):
+    # For status text in the photo list. Table cells can't be coloured from a
+    # stylesheet, so these repeat the #statusDot colours in the theme files.
     COLOURS = {
-        "pending": "#5f5f66",
-        "processing": "#d1935e",
-        "done": "#7bc9a0",
-        "skipped": "#6f8fa8",
-        "error": "#e2796a",
+        "dark": {"pending": "#8f8d89", "processing": "#d1935e",
+                 "done": "#7bc9a0", "skipped": "#6f8fa8", "error": "#e2796a"},
+        "light": {"pending": "#5f5f5f", "processing": "#8a5200",
+                  "done": "#1b7340", "skipped": "#3f6480", "error": "#b02a1e"},
     }
 
     def __init__(self, status="pending"):
@@ -2836,6 +2887,7 @@ class StatusDot(QLabel):
 class PhotoScribe(QMainWindow):
     # Results from background lookups, delivered on the GUI thread
     _geocode_done = Signal(object, str)    # ((lat, lon) or None, matched), place
+    _models_found = Signal(int, str, object)  # check number, address, find_models()
     _gpx_matched = Signal(int, object)     # run id, {filepath: coords}
 
     def __init__(self):
@@ -2871,11 +2923,17 @@ class PhotoScribe(QMainWindow):
         self._autofilled_fields: set = set()
         self._preview_cache = {}
 
+        self._model_check = 0
+        self._models_found.connect(self._apply_models)
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._refresh_models)
+
         self._init_ui()
         self._prompt_skills = self._load_prompt_skills()
         self._load_settings()
         self._check_dependencies()
-        QTimer.singleShot(500, self._refresh_models)
+        self._refresh_timer.start(500)
 
     def _load_prompt_skills(self):
         """Load the prompt fragments, reporting any problem in the Log."""
@@ -3003,10 +3061,6 @@ class PhotoScribe(QMainWindow):
         self.photo_table.verticalHeader().setVisible(False)
         self.photo_table.setShowGrid(False)
         self.photo_table.setAlternatingRowColors(True)
-        self.photo_table.setStyleSheet(
-            self.photo_table.styleSheet() +
-            "QTableWidget { alternate-background-color: #1f1f23; }"
-        )
         self.photo_table.currentCellChanged.connect(self._on_photo_selected)
         self.photo_table.cellDoubleClicked.connect(self._on_photo_double_clicked)
         self.photo_table.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -3016,8 +3070,9 @@ class PhotoScribe(QMainWindow):
         # Folder name
         self.folder_name_label = QLabel("")
         self.folder_name_label.setStyleSheet(
-            "color: #d1935e; font-size: 12px; font-weight: 600; border: none;"
+            "font-size: 12px; font-weight: 600; border: none;"
         )
+        set_tone(self.folder_name_label, "accent")
         left_layout.addWidget(self.folder_name_label)
 
         # Photo count
@@ -3123,13 +3178,15 @@ class PhotoScribe(QMainWindow):
         dl_header_layout = QHBoxLayout()
         self.model_download_label = QLabel("")
         self.model_download_label.setStyleSheet(
-            "font-size: 14px; font-weight: 600; color: #d1935e; border: none;"
+            "font-size: 14px; font-weight: 600; border: none;"
         )
+        set_tone(self.model_download_label, "accent")
         dl_header_layout.addWidget(self.model_download_label, 1)
 
         self.model_download_close_btn = QPushButton("✕")
         self.model_download_close_btn.setFixedSize(20, 20)
-        self.model_download_close_btn.setStyleSheet("border: none; font-size: 14px; color: #888;")
+        self.model_download_close_btn.setStyleSheet("border: none; font-size: 14px; ")
+        set_tone(self.model_download_close_btn, "muted")
         self.model_download_close_btn.clicked.connect(self.model_download_widget.hide)
         dl_header_layout.addWidget(self.model_download_close_btn)
         dl_layout.addLayout(dl_header_layout)
@@ -3168,7 +3225,8 @@ class PhotoScribe(QMainWindow):
 
         preset_row = QHBoxLayout()
         preset_label = QLabel("Presets:")
-        preset_label.setStyleSheet("color: #7e7c78; font-size: 11px;")
+        preset_label.setStyleSheet("font-size: 11px;")
+        set_tone(preset_label, "muted")
         preset_row.addWidget(preset_label)
 
         self.prompt_preset_combo = ComboBox()
@@ -3190,7 +3248,8 @@ class PhotoScribe(QMainWindow):
 
         delete_preset_btn = QPushButton("Delete")
         delete_preset_btn.setFixedHeight(24)
-        delete_preset_btn.setStyleSheet("font-size: 11px; padding: 2px 10px; color: #e2796a;")
+        delete_preset_btn.setStyleSheet("font-size: 11px; padding: 2px 10px; ")
+        set_tone(delete_preset_btn, "bad")
         delete_preset_btn.clicked.connect(self._delete_prompt_preset)
         preset_row.addWidget(delete_preset_btn)
 
@@ -3209,7 +3268,8 @@ class PhotoScribe(QMainWindow):
 
         style_row = QHBoxLayout()
         style_label = QLabel("Caption written to the file:")
-        style_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        style_label.setStyleSheet("font-size: 12px;")
+        set_tone(style_label, "muted")
         style_row.addWidget(style_label)
         self.file_style_combo = ComboBox()
         for sid, label, _ in FILE_STYLES:
@@ -3223,7 +3283,8 @@ class PhotoScribe(QMainWindow):
         outputs_layout.addLayout(style_row)
 
         posts_label = QLabel("Also write posts for:")
-        posts_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        posts_label.setStyleSheet("font-size: 12px;")
+        set_tone(posts_label, "muted")
         outputs_layout.addWidget(posts_label)
         posts_row = QHBoxLayout()
         posts_row.setSpacing(18)
@@ -3282,8 +3343,9 @@ class PhotoScribe(QMainWindow):
 
         self.folder_context_label = QLabel("")
         self.folder_context_label.setStyleSheet(
-            "color: #d1935e; font-size: 11px; font-style: italic;"
+            "font-size: 11px; font-style: italic;"
         )
+        set_tone(self.folder_context_label, "accent")
         folder_ctx_row.addWidget(self.folder_context_label, 1)
 
         self.clear_folder_ctx_btn = QPushButton("Clear detected")
@@ -3311,7 +3373,8 @@ class PhotoScribe(QMainWindow):
         for row_idx, (label, key, placeholder) in enumerate(fields):
             row = row_idx + 1  # offset by 1 for the folder context row
             lbl = QLabel(label)
-            lbl.setStyleSheet("color: #8f8d89; font-size: 12px;")
+            lbl.setStyleSheet("font-size: 12px;")
+            set_tone(lbl, "muted")
             context_layout.addWidget(lbl, row, 0)
             edit = QLineEdit()
             edit.setPlaceholderText(placeholder)
@@ -3321,7 +3384,8 @@ class PhotoScribe(QMainWindow):
         # GPS coordinates row (after Notes): written to photos with no GPS
         gps_row = len(fields) + 1
         gps_lbl = QLabel("GPS:")
-        gps_lbl.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        gps_lbl.setStyleSheet("font-size: 12px;")
+        set_tone(gps_lbl, "muted")
         context_layout.addWidget(gps_lbl, gps_row, 0)
 
         gps_inner = QHBoxLayout()
@@ -3369,7 +3433,8 @@ class PhotoScribe(QMainWindow):
         # GPX track row: per-photo positions from a phone or GPS logger
         gpx_row = gps_row + 1
         gpx_lbl = QLabel("Track:")
-        gpx_lbl.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        gpx_lbl.setStyleSheet("font-size: 12px;")
+        set_tone(gpx_lbl, "muted")
         context_layout.addWidget(gpx_lbl, gpx_row, 0)
 
         gpx_inner = QHBoxLayout()
@@ -3384,10 +3449,12 @@ class PhotoScribe(QMainWindow):
         self.gpx_load_btn.clicked.connect(self._load_gpx)
         gpx_inner.addWidget(self.gpx_load_btn)
         self.gpx_status_lbl = QLabel("")
-        self.gpx_status_lbl.setStyleSheet("color: #9a9aa0; font-size: 11px;")
+        self.gpx_status_lbl.setStyleSheet("font-size: 11px;")
+        set_tone(self.gpx_status_lbl, "muted")
         gpx_inner.addWidget(self.gpx_status_lbl, 1)
         clock_lbl = QLabel("Camera clock:")
-        clock_lbl.setStyleSheet("color: #8f8d89; font-size: 11px;")
+        clock_lbl.setStyleSheet("font-size: 11px;")
+        set_tone(clock_lbl, "muted")
         gpx_inner.addWidget(clock_lbl)
         self.gpx_offset_combo = ComboBox()
         self.gpx_offset_combo.addItem("Auto", None)
@@ -3554,7 +3621,8 @@ class PhotoScribe(QMainWindow):
         self.text_mode_combos = {}
         for name in ("title", "caption"):
             mode_label = QLabel(f"Existing {name}")
-            mode_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+            mode_label.setStyleSheet("font-size: 12px;")
+            set_tone(mode_label, "muted")
             mode_label.setFixedWidth(110)
             existing_row.addWidget(mode_label)
             combo = ComboBox()
@@ -3575,9 +3643,8 @@ class PhotoScribe(QMainWindow):
 
         sidecar_naming_row = QHBoxLayout()
         sidecar_naming_label = QLabel("DAM")
-        sidecar_naming_label.setStyleSheet(
-            "QLabel { color: #8f8d89; font-size: 12px; }"
-            "QLabel:disabled { color: #5f5f66; }")
+        sidecar_naming_label.setStyleSheet("font-size: 12px;")
+        set_tone(sidecar_naming_label, "muted")
         sidecar_naming_label.setFixedWidth(110)
         sidecar_naming_row.addWidget(sidecar_naming_label)
         self.sidecar_naming_combo = ComboBox()
@@ -3599,7 +3666,8 @@ class PhotoScribe(QMainWindow):
 
         image_size_row = QHBoxLayout()
         image_size_label = QLabel("Image detail level:")
-        image_size_label.setStyleSheet("color: #a0a0a0; font-size: 12px;")
+        image_size_label.setStyleSheet("font-size: 12px;")
+        set_tone(image_size_label, "muted")
         image_size_label.setFixedWidth(110)
         image_size_row.addWidget(image_size_label)
         self.image_size_combo = ComboBox()
@@ -3615,7 +3683,8 @@ class PhotoScribe(QMainWindow):
 
         response_length_row = QHBoxLayout()
         response_length_label = QLabel("Keyword density:")
-        response_length_label.setStyleSheet("color: #8f8d89; font-size: 12px;")
+        response_length_label.setStyleSheet("font-size: 12px;")
+        set_tone(response_length_label, "muted")
         response_length_label.setFixedWidth(110)
         response_length_row.addWidget(response_length_label)
         self.response_length_combo = ComboBox()
@@ -3640,7 +3709,8 @@ class PhotoScribe(QMainWindow):
             "these terms where applicable, giving you consistent keywording."
         )
         kw_desc.setWordWrap(True)
-        kw_desc.setStyleSheet("color: #7e7c78; font-size: 12px; margin-bottom: 8px;")
+        kw_desc.setStyleSheet("font-size: 12px; margin-bottom: 8px;")
+        set_tone(kw_desc, "muted")
         kw_layout.addWidget(kw_desc)
 
         self.keywords_edit = QPlainTextEdit()
@@ -3670,7 +3740,8 @@ class PhotoScribe(QMainWindow):
             "export to the same file again, the changes are picked up."
         )
         lr_desc.setWordWrap(True)
-        lr_desc.setStyleSheet("color: #7e7c78; font-size: 12px;")
+        lr_desc.setStyleSheet("font-size: 12px;")
+        set_tone(lr_desc, "muted")
         lr_layout.addWidget(lr_desc)
         lr_row = QHBoxLayout()
         lr_import_btn = QPushButton("Import Lightroom Keywords…")
@@ -3709,7 +3780,8 @@ class PhotoScribe(QMainWindow):
             "contains a match, the corresponding preset/keywords are applied."
         )
         presets_desc.setWordWrap(True)
-        presets_desc.setStyleSheet("color: #7e7c78; font-size: 12px; margin-bottom: 8px;")
+        presets_desc.setStyleSheet("font-size: 12px; margin-bottom: 8px;")
+        set_tone(presets_desc, "muted")
         presets_layout.addWidget(presets_desc)
 
         self.presets_table = QTableWidget()
@@ -3761,10 +3833,6 @@ class PhotoScribe(QMainWindow):
         self.results_table.setSelectionMode(QAbstractItemView.SingleSelection)
         self.results_table.setShowGrid(False)
         self.results_table.setAlternatingRowColors(True)
-        self.results_table.setStyleSheet(
-            self.results_table.styleSheet() +
-            "QTableWidget { alternate-background-color: #1f1f23; }"
-        )
         self.results_table.currentCellChanged.connect(self._on_result_selected)
         results_list_layout.addWidget(self.results_table)
 
@@ -3778,7 +3846,8 @@ class PhotoScribe(QMainWindow):
 
         self.results_pos_label = QLabel("0 / 0")
         self.results_pos_label.setAlignment(Qt.AlignCenter)
-        self.results_pos_label.setStyleSheet("color: #7e7c78; font-size: 11px;")
+        self.results_pos_label.setStyleSheet("font-size: 11px;")
+        set_tone(self.results_pos_label, "muted")
         results_nav_row.addWidget(self.results_pos_label)
 
         self.results_next_btn = QPushButton()
@@ -3801,16 +3870,18 @@ class PhotoScribe(QMainWindow):
         # Folder path in results
         self.detail_folder = QLabel("")
         self.detail_folder.setStyleSheet(
-            "font-size: 11px; color: #7e7c78; border: none; padding: 0;"
+            "font-size: 11px; border: none; padding: 0;"
         )
+        set_tone(self.detail_folder, "muted")
         detail_layout.addWidget(self.detail_folder)
 
         # Filename header
         self.detail_filename = QLabel("Select a photo to view metadata")
         self.detail_filename.setStyleSheet(
-            "font-size: 14px; font-weight: 600; color: #d1935e; "
+            "font-size: 14px; font-weight: 600; "
             "padding: 4px 0; border: none;"
         )
+        set_tone(self.detail_filename, "accent")
         detail_layout.addWidget(self.detail_filename)
 
         # Photo preview
@@ -3822,19 +3893,16 @@ class PhotoScribe(QMainWindow):
         # (including the copy buttons) is clipped off.
         self.detail_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.detail_preview.setAlignment(Qt.AlignCenter)
-        self.detail_preview.setStyleSheet(
-            "background-color: #17171a; border: 1px solid #2a2a2f; "
-            "border-radius: 6px; color: #5f5f66; font-size: 12px;"
-        )
         self.detail_preview.setText("No preview")
         detail_layout.addWidget(self.detail_preview)
 
         # Title
         self.detail_title_label = QLabel("TITLE")
         self.detail_title_label.setStyleSheet(
-            "color: #7e7c78; font-size: 10px; font-weight: 600; "
+            "font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
+        set_tone(self.detail_title_label, "muted")
         detail_layout.addLayout(self._field_header(
             self.detail_title_label,
             self._make_copy_button(lambda: self.detail_title.text(), "title")))
@@ -3846,9 +3914,10 @@ class PhotoScribe(QMainWindow):
         # Caption
         self.detail_caption_label = QLabel("CAPTION")
         self.detail_caption_label.setStyleSheet(
-            "color: #7e7c78; font-size: 10px; font-weight: 600; "
+            "font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
+        set_tone(self.detail_caption_label, "muted")
         detail_layout.addLayout(self._field_header(
             self.detail_caption_label,
             self._make_copy_button(
@@ -3863,9 +3932,10 @@ class PhotoScribe(QMainWindow):
         # Keywords
         kw_label = QLabel("KEYWORDS")
         kw_label.setStyleSheet(
-            "color: #7e7c78; font-size: 10px; font-weight: 600; "
+            "font-size: 10px; font-weight: 600; "
             "letter-spacing: 1px; margin-top: 4px; border: none;"
         )
+        set_tone(kw_label, "muted")
         detail_layout.addLayout(self._field_header(
             kw_label,
             self._make_copy_button(
@@ -3881,15 +3951,17 @@ class PhotoScribe(QMainWindow):
 
         # Keyword count
         self.kw_count_label = QLabel("")
-        self.kw_count_label.setStyleSheet("color: #5f5f66; font-size: 11px; border: none;")
+        self.kw_count_label.setStyleSheet("font-size: 11px; border: none;")
+        set_tone(self.kw_count_label, "hint")
         detail_layout.addWidget(self.kw_count_label)
 
         # Posts: one box per platform, shown only when the photo has one.
         self.posts_header = QLabel("POSTS · copy and paste, not written to the file")
         self.posts_header.setStyleSheet(
-            "color: #d1935e; font-size: 10px; font-weight: 700; "
+            "font-size: 10px; font-weight: 700; "
             "letter-spacing: 1px; margin-top: 10px; border: none;"
         )
+        set_tone(self.posts_header, "accent")
         self.write_posts_btn = QPushButton("Write posts")
         self.write_posts_btn.setFixedHeight(26)
         self.write_posts_btn.setStyleSheet("font-size: 11px; padding: 2px 12px;")
@@ -3911,11 +3983,13 @@ class PhotoScribe(QMainWindow):
             box_layout.setSpacing(4)
             name = QLabel(label.upper())
             name.setStyleSheet(
-                "color: #7e7c78; font-size: 10px; font-weight: 600; "
+                "font-size: 10px; font-weight: 600; "
                 "letter-spacing: 1px; margin-top: 4px; border: none;"
             )
+            set_tone(name, "muted")
             count = QLabel("")
-            count.setStyleSheet("color: #5f5f66; font-size: 11px; border: none;")
+            count.setStyleSheet("font-size: 11px; border: none;")
+            set_tone(count, "hint")
             edit = QTextEdit()
             # Tall enough to read a typical post without an inner scroll bar;
             # the short formats get short boxes.
@@ -3959,8 +4033,9 @@ class PhotoScribe(QMainWindow):
         self.log_text.setReadOnly(True)
         self.log_text.setStyleSheet(
             "font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace; "
-            "font-size: 11px; color: #7e7c78;"
+            "font-size: 11px; "
         )
+        set_tone(self.log_text, "muted")
         log_layout.addWidget(self.log_text)
         self.tabs.addTab(log_tab, "Log")
 
@@ -4047,10 +4122,13 @@ class PhotoScribe(QMainWindow):
             main_layout.addLayout(footer)
 
         # Kick off model check
-        QTimer.singleShot(500, self._refresh_models)
+        self._refresh_timer.start(500)
 
     def _on_backend_changed(self, index):
         """Reconfigure UI when backend is switched."""
+        self._model_check += 1  # ignore a check still running for the old one
+        self._refresh_timer.stop()
+        self.refresh_btn.setEnabled(True)
         # 0: Ollama, 1: LM Studio, 2: OpenAI API
         is_openai_api = (index == 2)
 
@@ -4067,8 +4145,7 @@ class PhotoScribe(QMainWindow):
             self.model_combo.addItems([
                 "gpt-4o", "gpt-4-turbo", "gpt-4o-mini"
             ])
-            self.ollama_status.setText("● OpenAI API")
-            self.ollama_status.setStyleSheet("color: #27ae60; font-size: 12px;")
+            self._set_status_pill("● OpenAI API", "on")
         else:
             self.api_key_edit.setPlaceholderText("Optional, for remote/hosted models")
             self.api_key_label.setText("API Key:")
@@ -4077,7 +4154,9 @@ class PhotoScribe(QMainWindow):
             else: # LM Studio
                 self.ollama_url.setText("http://localhost:1234")
             # Trigger a refresh to discover models for the new backend
-            QTimer.singleShot(100, self._refresh_models)
+            # The old backend's models don't apply to the new one
+            self.model_combo.clear()
+            self._refresh_timer.start(100)
 
         # Persist the choice
         backend_map = {0: "ollama", 1: "openai", 2: "openai_api"}
@@ -4098,6 +4177,8 @@ class PhotoScribe(QMainWindow):
         """Toggle between light and dark themes."""
         self.current_theme = "light" if self.current_theme == "dark" else "dark"
         self._apply_theme()
+        for row in range(min(len(self.photos), self.photo_table.rowCount())):
+            self._colour_photo_row(row)
 
     # ── Settings persistence ──
 
@@ -4583,11 +4664,7 @@ class PhotoScribe(QMainWindow):
         btn.setFixedSize(26, 22)
         btn.setCursor(Qt.PointingHandCursor)
         btn.setToolTip(f"Copy {what}")
-        btn.setStyleSheet(
-            "QToolButton { border: none; background: transparent; "
-            "border-radius: 5px; padding: 2px; }"
-            "QToolButton:hover { background-color: #232326; }"
-        )
+        btn.setObjectName("copyButton")
         def do_copy():
             text = get_text() or ""
             if not text.strip():
@@ -4615,66 +4692,39 @@ class PhotoScribe(QMainWindow):
     # ── Model management ──
 
     def _refresh_models(self):
-        url = self.ollama_url.text().rstrip("/")
-        api_key = self.api_key_edit.text().strip()
-
+        """Look for the backend's models in the background. An address that
+        doesn't answer takes seconds to time out, which froze the window."""
+        self._model_check += 1  # results of earlier checks are now out of date
         # OpenAI API has a fixed list, no discovery needed
         if self.backend == "openai_api":
             return
+        check = self._model_check
+        url = self.ollama_url.text().rstrip("/")
+        api_key = self.api_key_edit.text().strip()
+        self._set_status_pill("● Looking for models…", "wait")
+        self.refresh_btn.setEnabled(False)
 
-        model_names = []
-        backend_label = ""
-        connected_url = url
-
-        # Known fallback URLs to probe if the configured URL fails
-        FALLBACK_URLS = ["http://localhost:1234", "http://localhost:11434"]
-
-        def _probe(probe_url):
-            """Try Ollama then OpenAI-compatible API at probe_url."""
-            headers = {}
-            if api_key:
-                headers["Authorization"] = f"Bearer {api_key}"
-
-            # Ollama
+        def _worker():
+            found = find_models(url, api_key)
             try:
-                resp = requests.get(f"{probe_url}/api/tags", timeout=3, headers=headers)
-                resp.raise_for_status()
-                names = [m["name"] for m in resp.json().get("models", [])]
-                if names:
-                    return names, "Ollama"
-            except Exception:
-                pass
-            # OpenAI-compatible (LM Studio, Jan, etc.)
-            try:
-                resp = requests.get(f"{probe_url}/v1/models", timeout=3, headers=headers)
-                resp.raise_for_status()
-                SKIP = ("embed", "rerank", "whisper", "tts", "dall-e")
-                names = [
-                    m["id"] for m in resp.json().get("data", [])
-                    if isinstance(m, dict)
-                    and not any(s in m["id"].lower() for s in SKIP)
-                ]
-                if names:
-                    return names, "LM Studio"
-            except Exception:
-                pass
-            return [], ""
+                self._models_found.emit(check, url, found)
+            except RuntimeError:
+                pass  # the window has closed
+        threading.Thread(target=_worker, daemon=True).start()
 
-        # Try configured URL first
-        model_names, backend_label = _probe(url)
-
-        # If that failed, silently try known fallback URLs
-        if not model_names:
-            for fallback in FALLBACK_URLS:
-                if fallback.rstrip("/") == url:
-                    continue
-                model_names, backend_label = _probe(fallback)
-                if model_names:
-                    connected_url = fallback
-                    self.ollama_url.setText(fallback)
-                    break
-
-        self._on_url_changed(self.ollama_url.text())
+    def _apply_models(self, check, url, found):
+        if check != self._model_check:
+            return
+        self.refresh_btn.setEnabled(True)
+        if self.ollama_url.text().rstrip("/") != url:
+            # Edited meanwhile: these aren't that server's models, and the new
+            # address may be only half typed, so don't contact it unasked.
+            self.model_combo.clear()
+            self._set_status_pill("● Address changed: press Refresh", "wait")
+            return
+        model_names, backend_label, connected_url = found
+        if connected_url != url:
+            self.ollama_url.setText(connected_url)
 
         if model_names:
             # Sort: prefer gemma models first, then alphabetical
@@ -4820,16 +4870,13 @@ class PhotoScribe(QMainWindow):
             # Filename
             item = QTableWidgetItem(photo.filename)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-            if photo.status == "error":
-                item.setForeground(QColor("#e2796a"))
             self.photo_table.setItem(row, 1, item)
 
             # Status text
             status_item = QTableWidgetItem(photo.status.capitalize())
             status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-            status_item.setForeground(
-                QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
             self.photo_table.setItem(row, 2, status_item)
+            self._colour_photo_row(row)
 
             # Title preview
             title_text = photo.metadata.title if photo.metadata else ""
@@ -4842,6 +4889,16 @@ class PhotoScribe(QMainWindow):
         total = len(self.photos)
         done = sum(1 for p in self.photos if p.status == "done")
         self.photo_count_label.setText(f"{total} photos loaded, {done} processed")
+
+    def _colour_photo_row(self, row):
+        """Status colours for one row, in the current theme."""
+        status = self.photos[row].status
+        colours = StatusDot.COLOURS[
+            "light" if self.current_theme == "light" else "dark"]
+        colour = QColor(colours.get(status, colours["pending"]))
+        self.photo_table.item(row, 2).setForeground(colour)
+        if status == "error":
+            self.photo_table.item(row, 1).setForeground(colour)
 
     def _update_photo_row(self, row):
         """Update a single row in the photo table (avoids full refresh)."""
@@ -4856,14 +4913,11 @@ class PhotoScribe(QMainWindow):
         self.photo_table.setCellWidget(row, 0, container)
         item = QTableWidgetItem(photo.filename)
         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-        if photo.status == "error":
-            item.setForeground(QColor("#e2796a"))
         self.photo_table.setItem(row, 1, item)
         status_item = QTableWidgetItem(photo.status.capitalize())
         status_item.setFlags(status_item.flags() & ~Qt.ItemIsEditable)
-        status_item.setForeground(
-            QColor(StatusDot.COLOURS.get(photo.status, "#5f5f66")))
         self.photo_table.setItem(row, 2, status_item)
+        self._colour_photo_row(row)
         title_text = photo.metadata.title if photo.metadata else ""
         title_item = QTableWidgetItem(title_text)
         title_item.setFlags(title_item.flags() & ~Qt.ItemIsEditable)
@@ -4958,9 +5012,9 @@ class PhotoScribe(QMainWindow):
             self.gps_lookup_check.blockSignals(False)
 
     def _set_gps_status(self, text, ok=None):
-        colour = {True: "#7bc9a0", False: "#e2796a"}.get(ok, "#9a9aa0")
         self.gps_status_lbl.setText(text)
-        self.gps_status_lbl.setStyleSheet(f"color: {colour}; font-size: 11px;")
+        self.gps_status_lbl.setStyleSheet("font-size: 11px;")
+        set_tone(self.gps_status_lbl, {True: "good", False: "bad"}.get(ok, "muted"))
 
     def _batch_gps_coords(self):
         """The coordinates in the GPS fields, or None if empty or invalid."""
@@ -5595,14 +5649,6 @@ class PhotoScribe(QMainWindow):
         self.detail_caption.setText(photo.metadata.caption)
         self.detail_keywords.setText(", ".join(photo.metadata.keywords))
         # Mark fields whose existing value was kept (skip-if-present was on)
-        kept_style = (
-            "color: #2e9e5b; font-size: 10px; font-weight: 600; "
-            "letter-spacing: 1px; margin-top: 4px; border: none;"
-        )
-        plain_style = (
-            "color: #7e7c78; font-size: 10px; font-weight: 600; "
-            "letter-spacing: 1px; margin-top: 4px; border: none;"
-        )
         for name, label in (("title", self.detail_title_label),
                             ("caption", self.detail_caption_label)):
             base = " ".join(getattr(photo.metadata, name + "_base").split())
@@ -5613,7 +5659,7 @@ class PhotoScribe(QMainWindow):
                 shown = base if len(base) <= 30 else base[:30] + "…"
                 note = f" · GOES AFTER “{shown}”"
             label.setText(name.upper() + note)
-            label.setStyleSheet(kept_style if note else plain_style)
+            set_tone(label, "good" if note else "muted")
         kw_count = len(photo.metadata.keywords)
         self.kw_count_label.setText(f"{kw_count} keyword{'s' if kw_count != 1 else ''}")
         posts = getattr(photo.metadata, "posts", None) or {}
@@ -5700,11 +5746,11 @@ class PhotoScribe(QMainWindow):
         limit = POST_TARGET_LIMITS.get(pid)
         if limit:
             count.setText(f"{n} / {limit}")
-            colour = "#e2796a" if n > limit else "#5f5f66"
+            tone = "bad" if n > limit else "hint"
         else:
             count.setText(f"{n} characters")
-            colour = "#5f5f66"
-        count.setStyleSheet(f"color: {colour}; font-size: 11px; border: none;")
+            tone = "hint"
+        set_tone(count, tone)
 
     def _results_prev(self):
         completed = self._get_completed_photos()
@@ -6494,7 +6540,7 @@ class PhotoScribe(QMainWindow):
         grid.setSpacing(10)
         for i, rec in enumerate(reversed(self._GEMMA4.values())):
             pull_cmd = f"ollama pull {rec['model']}"
-            label = QLabel(f"<b>{rec['desc']}</b><br><span style='color:#888;'>{rec['size']}</span>")
+            label = QLabel(f"<b>{rec['desc']}</b><br><small>{rec['size']}</small>")
             grid.addWidget(label, i, 0)
 
             pull_btn = QPushButton(f"Pull {rec['model']}")
@@ -6636,8 +6682,9 @@ class PhotoScribe(QMainWindow):
         self.model_download_progress.setVisible(True)
         self.model_download_label.setText(f"Downloading {model_name}...")
         self.model_download_label.setStyleSheet(
-            "font-size: 14px; font-weight: 600; color: #d1935e; border: none;"
+            "font-size: 14px; font-weight: 600; border: none;"
         )
+        set_tone(self.model_download_label, "accent")
         self.model_download_progress.setValue(0)
 
         class PullThread(QThread):
@@ -6711,14 +6758,16 @@ class PhotoScribe(QMainWindow):
         if "successfully" in message or "finished" in message:
             self.model_download_label.setText(message)
             self.model_download_label.setStyleSheet(
-                "font-size: 14px; font-weight: 600; color: #7bc9a0; border: none;"
+                "font-size: 14px; font-weight: 600; border: none;"
             )
+            set_tone(self.model_download_label, "good")
             QTimer.singleShot(1000, self._refresh_models)
         else:
             self.model_download_label.setText(message)
             self.model_download_label.setStyleSheet(
-                "font-size: 14px; font-weight: 600; color: #e2796a; border: none;"
+                "font-size: 14px; font-weight: 600; border: none;"
             )
+            set_tone(self.model_download_label, "bad")
 
         # Clean up thread reference safely
         QTimer.singleShot(2000, lambda: setattr(self, '_pull_thread', None))
