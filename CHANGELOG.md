@@ -2,6 +2,14 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.5] — 2026-12-28
+
+### Changed
+- **Each photo appears in Results as soon as it is finished**, so you can review and edit while the rest are generated. The photo you are looking at stays on screen. Writing to files and exporting still wait until generation ends or is stopped.
+
+### Fixed
+- Results shows the new text after a photo is regenerated or a CSV is imported. It kept the old text on screen until another photo was selected.
+
 ## [1.8.5.4] — 2026-12-28
 
 ### Fixed

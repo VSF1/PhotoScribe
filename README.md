@@ -111,7 +111,7 @@ You can generate and export metadata without ExifTool, but you won't be able to 
 2. **Fill in the batch context** — location, event, date, photographer. The more context you give the AI, the better the results
 3. **Pick your model** in the Settings tab (PhotoScribe auto-detects what's available in LM Studio or Ollama)
 4. **Click Generate Metadata** — the AI works through each photo one by one
-5. **Review everything** in the Results tab. You can edit titles, captions, and keywords directly before writing
+5. **Review everything** in the Results tab. You can edit titles, captions, and keywords directly before writing. Each photo appears there as soon as it's finished, so you can start while the rest are still generating
 6. **Click Write Metadata to Files** when you're happy
 
 You can also **Export CSV** to review or bulk-edit a whole batch in a spreadsheet, then **Import CSV** to load your edits back in. Double-click any processed photo in the list to jump straight to its entry in the Results tab.
