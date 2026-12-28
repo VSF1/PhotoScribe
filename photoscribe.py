@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.4"
+APP_VERSION = "1.8.5.5"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -4022,8 +4022,13 @@ class PhotoScribe(QMainWindow):
         results_layout.addWidget(results_splitter)
         self._results_tab_index = self.tabs.addTab(results_tab, "Results")
 
-        # Track which result is selected
+        # Track which result is selected. The row moves as photos finish, so
+        # the photo itself is kept too.
         self._current_result_index = -1
+        self._discard_results = False  # the running batch was cleared
+        self._results_rows = []      # the photo on each row of the list
+        self._results_photo = None   # the photo the user is looking at
+        self._detail_metadata = None  # what the detail panel was filled from
         self._updating_detail = False
 
         # ── Log Tab ──
@@ -4826,7 +4831,8 @@ class PhotoScribe(QMainWindow):
             if parent_folder:
                 self.folder_name_label.setText(f"\U0001f4c1 {parent_folder}")
 
-        self.status_label.setText("Ready")
+        self.status_label.setText(
+            self._DISCARD_STATUS if self._discard_results else "Ready")
 
         # Detect and apply folder context
         filepaths = [item.filepath for item in items]
@@ -4839,6 +4845,8 @@ class PhotoScribe(QMainWindow):
 
         self._file_loader = None
 
+    _DISCARD_STATUS = "Stopping the previous batch…"
+
     def _clear_all(self):
         # Delete this folder's resume file first — it's keyed off the first
         # photo's directory, so we have to do it before dropping the list.
@@ -4849,29 +4857,29 @@ class PhotoScribe(QMainWindow):
                 self.log("Cleared saved progress for this folder")
             except Exception:
                 pass
-        self.photos.clear()
+        # Results arrive by position in the list, so what the running batch
+        # still sends must not reach photos added after this. A new list, as
+        # the worker holds the old one.
+        self.photos = []
+        self._posts_photo = None
+        if self._posts_worker:
+            self._posts_worker.cancel()
+        self.write_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        if self.worker:
+            self._discard_results = True
+            self.worker.cancel()
+            self.stop_btn.setEnabled(False)
+            self.progress_bar.setVisible(False)
+            self.status_label.setText(self._DISCARD_STATUS)
         self.folder_name_label.setText("")
         # Drop anything we auto-detected for the folder just cleared, so the
         # next batch starts clean instead of inheriting the last one's context.
         self._clear_folder_context()
         self._clear_looked_up_gps()
         self._match_gpx()  # resets the track status to "add photos"
-        self._current_result_index = -1
         self._refresh_photo_table()
         self._refresh_results_table()
-        # Clear detail panel
-        self._updating_detail = True
-        self.detail_folder.setText("")
-        self.detail_filename.setText("Select a photo to view metadata")
-        self.detail_title.clear()
-        self.detail_caption.clear()
-        self.detail_keywords.clear()
-        self.kw_count_label.setText("")
-        for box, edit, _, _ in self.post_boxes.values():
-            edit.clear()
-            box.setVisible(False)
-        self.posts_row_widget.setVisible(False)
-        self._updating_detail = False
         self.log("Cleared all photos")
 
     def _refresh_photo_table(self):
@@ -4973,6 +4981,7 @@ class PhotoScribe(QMainWindow):
                 count += 1
         if count == 0:
             return
+        self._refresh_results_table()
         self.log(f"Regenerating {count} photo{'s' if count != 1 else ''}...")
         self._force_paths = {self.photos[i].filepath for i in indices
                              if 0 <= i < len(self.photos)}
@@ -5539,7 +5548,7 @@ class PhotoScribe(QMainWindow):
         return f"{h}h {m:02d}m"
 
     def _on_progress(self, index, status):
-        if index < 0 or index >= len(self.photos):
+        if self._discard_results or index < 0 or index >= len(self.photos):
             return
         self.photos[index].status = status
         self._update_photo_row(index)
@@ -5551,13 +5560,14 @@ class PhotoScribe(QMainWindow):
         )
 
     def _on_result(self, index, result):
-        if index < 0 or index >= len(self.photos):
+        if self._discard_results or index < 0 or index >= len(self.photos):
             return
         if isinstance(result, PhotoMetadata):
             if self.dedup_keywords_check.isChecked():
                 result.keywords = deduplicate_keywords(result.keywords)
             self.photos[index].metadata = result
             self.photos[index].status = "done"
+            self._refresh_results_table()  # ready to review straight away
         else:
             self.photos[index].status = "error"
             self.photos[index].error_msg = str(result)
@@ -5581,7 +5591,15 @@ class PhotoScribe(QMainWindow):
     def _on_finished(self):
         self.generate_btn.setVisible(True)
         self.stop_btn.setVisible(False)
+        self.stop_btn.setEnabled(True)
         self.progress_bar.setVisible(False)
+
+        if self._discard_results:
+            # Any photos listed now came later: nothing to report or auto-write
+            self._discard_results = False
+            self.worker = None
+            self.status_label.setText("Ready")
+            return
 
         done = sum(1 for p in self.photos if p.status == "done")
         errors = sum(1 for p in self.photos if p.status == "error")
@@ -5620,29 +5638,76 @@ class PhotoScribe(QMainWindow):
     # ── Results ──
 
     def _refresh_results_table(self):
-        completed = [p for p in self.photos if p.status == "done" and p.metadata]
-        self.results_table.setRowCount(len(completed))
-
+        """Bring the list up to date, adding and removing only the rows that
+        changed. Called after every photo, so it mustn't disturb the photo
+        on screen, the scroll position or an edit in progress."""
+        completed = self._get_completed_photos()
+        table, rows = self.results_table, self._results_rows
+        scroll = table.verticalScrollBar().value()
+        table.blockSignals(True)
+        keep = {id(p) for p in completed}
+        for row in range(len(rows) - 1, -1, -1):
+            if id(rows[row]) not in keep:
+                table.removeRow(row)
+                del rows[row]
         for row, photo in enumerate(completed):
-            # Status dot (green = done)
-            dot = StatusDot("done")
-            container = QWidget()
-            cl = QHBoxLayout(container)
-            cl.setContentsMargins(4, 0, 0, 0)
-            cl.addWidget(dot)
-            self.results_table.setCellWidget(row, 0, container)
+            if row >= len(rows) or rows[row] is not photo:
+                rows.insert(row, photo)
+                self._insert_result_row(row, photo)
+        del rows[len(completed):]
+        table.setRowCount(len(completed))
 
-            # Filename
-            item = QTableWidgetItem(photo.filename)
-            item.setFlags(item.flags() & ~Qt.ItemIsEditable)
-            self.results_table.setItem(row, 1, item)
-            self.results_table.setRowHeight(row, 30)
-
-        # Auto-select first if nothing selected
-        if completed and self._current_result_index < 0:
-            self.results_table.selectRow(0)
-
+        # Stay on the same photo. If it's being regenerated, show a neighbour
+        # until it's back.
+        wanted = next((r for r, p in enumerate(completed)
+                       if p is self._results_photo), None)
+        if not completed:
+            self._current_result_index = -1
+            self._clear_detail()
+        else:
+            if wanted is None:
+                wanted = min(max(self._current_result_index, 0), len(completed) - 1)
+                if self._results_photo is None:
+                    self._results_photo = completed[wanted]
+            self._current_result_index = wanted
+            if table.currentRow() != wanted:
+                table.selectRow(wanted)
+            if completed[wanted].metadata is not self._detail_metadata:
+                self._load_detail(completed[wanted])
+        table.blockSignals(False)
+        table.verticalScrollBar().setValue(scroll)
         self._update_results_pos_label()
+
+    def _insert_result_row(self, row, photo):
+        self.results_table.insertRow(row)
+        # Status dot (green = done)
+        container = QWidget()
+        cl = QHBoxLayout(container)
+        cl.setContentsMargins(4, 0, 0, 0)
+        cl.addWidget(StatusDot("done"))
+        self.results_table.setCellWidget(row, 0, container)
+        # Filename
+        item = QTableWidgetItem(photo.filename)
+        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+        self.results_table.setItem(row, 1, item)
+        self.results_table.setRowHeight(row, 30)
+
+    def _clear_detail(self):
+        """Empty the detail panel, when there is no result to show."""
+        self._updating_detail = True
+        self._results_photo = self._detail_metadata = None
+        self.detail_folder.setText("")
+        self.detail_filename.setText("Select a photo to view metadata")
+        self.detail_preview.setText("No preview")
+        self.detail_title.clear()
+        self.detail_caption.clear()
+        self.detail_keywords.clear()
+        self.kw_count_label.setText("")
+        for box, edit, _, _ in self.post_boxes.values():
+            edit.clear()
+            box.setVisible(False)
+        self.posts_row_widget.setVisible(False)
+        self._updating_detail = False
 
     def _get_completed_photos(self):
         return [p for p in self.photos if p.status == "done" and p.metadata]
@@ -5652,12 +5717,14 @@ class PhotoScribe(QMainWindow):
         if row < 0 or row >= len(completed):
             return
         self._current_result_index = row
+        self._results_photo = completed[row]
         self._load_detail(completed[row])
         self._update_results_pos_label()
 
     def _load_detail(self, photo):
         """Load a photo's metadata into the detail panel."""
         self._updating_detail = True
+        self._detail_metadata = photo.metadata
         # Show folder path
         self.detail_folder.setText(os.path.dirname(photo.filepath))
         self.detail_filename.setText(photo.filename)
@@ -5733,7 +5800,7 @@ class PhotoScribe(QMainWindow):
         completed = self._get_completed_photos()
         if self._current_result_index < 0 or self._current_result_index >= len(completed):
             return
-        photo = completed[self._current_result_index]
+        photo = self._results_photo = completed[self._current_result_index]
         photo.metadata.title = self.detail_title.text()
         photo.metadata.caption = self.detail_caption.toPlainText()
         kws_text = self.detail_keywords.toPlainText()
@@ -5750,7 +5817,7 @@ class PhotoScribe(QMainWindow):
         completed = self._get_completed_photos()
         if self._current_result_index < 0 or self._current_result_index >= len(completed):
             return
-        photo = completed[self._current_result_index]
+        photo = self._results_photo = completed[self._current_result_index]
         for pid, (box, edit, _, _) in self.post_boxes.items():
             # isHidden, not isVisible: the latter is False whenever the Results
             # tab isn't the one on screen, which would silently drop edits.

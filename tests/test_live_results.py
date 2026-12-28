@@ -1,0 +1,153 @@
+"""Photos show in Results as they finish, without disturbing the user."""
+import threading
+
+import pytest
+
+from photoscribe import OllamaWorker, PhotoItem, PhotoMetadata, PhotoScribe
+
+
+@pytest.fixture
+def window(qtbot):
+    w = PhotoScribe()
+    qtbot.addWidget(w)
+    w.photos = [PhotoItem(f"/x/{n}.jpg", f"{n}.jpg") for n in "abcd"]
+    w._refresh_photo_table()
+    yield w
+    w.photos = []
+
+
+def finish(w, index, title):
+    w._on_result(index, PhotoMetadata(title=title, keywords=["k"]))
+
+
+def names(w):
+    t = w.results_table
+    return "".join(t.item(r, 1).text()[0] for r in range(t.rowCount()))
+
+
+def test_first_photo_shows_at_once(window):
+    finish(window, 0, "A")
+    assert names(window) == "a"
+    assert window.detail_title.text() == "A"
+    assert window.results_pos_label.text() == "1 / 1"
+    window._on_result(1, "Error: no")
+    assert names(window) == "a"
+
+
+def test_edits_stay_with_their_photo(window):
+    """A photo finishing above the open one moves its row."""
+    finish(window, 2, "C")
+    window.detail_title.setText("C edited")
+    window.detail_title.setCursorPosition(1)
+    finish(window, 0, "A")
+    finish(window, 3, "D")
+    assert names(window) == "acd"
+    assert window.results_table.currentRow() == 1
+    assert window.results_pos_label.text() == "2 / 3"
+    assert window.detail_title.text() == "C edited"
+    assert window.detail_title.cursorPosition() == 1
+    window.detail_caption.setPlainText("still C")
+    assert window.photos[2].metadata.caption == "still C"
+    assert window.photos[0].metadata.title == "A"
+    assert window.photos[0].metadata.caption == ""
+
+
+def test_regenerated_photo_comes_back_with_new_text(window, monkeypatch):
+    monkeypatch.setattr(window, "_start_processing", lambda: None)
+    for i, t in enumerate("ABC"):
+        finish(window, i, t)
+    window.results_table.selectRow(1)
+    window._regenerate_photos([1])
+    assert names(window) == "ac"
+    finish(window, 1, "B new")
+    assert names(window) == "abc"
+    assert window.detail_title.text() == "B new"
+
+
+def test_editing_a_neighbour_keeps_it_open(window, monkeypatch):
+    monkeypatch.setattr(window, "_start_processing", lambda: None)
+    for i, t in enumerate("ABC"):
+        finish(window, i, t)
+    window.results_table.selectRow(1)
+    window._regenerate_photos([1])
+    window.detail_title.setText("C edited")
+    finish(window, 1, "B new")
+    assert window.detail_title.text() == "C edited"
+    assert window.photos[2].metadata.title == "C edited"
+    assert window.photos[1].metadata.title == "B new"
+
+
+def test_regenerating_everything_empties_the_panel(window, monkeypatch):
+    monkeypatch.setattr(window, "_start_processing", lambda: None)
+    finish(window, 0, "A")
+    window._regenerate_photos([0])
+    assert names(window) == "" and window.detail_title.text() == ""
+    finish(window, 0, "A2")
+    assert window.detail_title.text() == "A2"
+
+
+def test_scroll_position_is_kept(window, qapp):
+    window.photos = [PhotoItem(f"/x/{n}.jpg", f"{n}.jpg") for n in range(80)]
+    window._refresh_photo_table()
+    window.show()
+    window.tabs.setCurrentIndex(window._results_tab_index)
+    for i in range(79):
+        finish(window, i, str(i))
+    qapp.processEvents()
+    bar = window.results_table.verticalScrollBar()
+    bar.setValue(bar.maximum() // 2)
+    before = bar.value()
+    assert before > 0
+    finish(window, 79, "79")
+    assert bar.value() == before
+
+
+def test_clear_all_drops_results_of_the_running_batch(window, qtbot, monkeypatch):
+    """A late result went to whichever photo then had the same position."""
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(self, img, prompt):
+        calls.append(1)
+        started.set()
+        release.wait(10)
+        return '{"title": "Old", "caption": "Old", "keywords": ["old"]}'
+    monkeypatch.setattr(OllamaWorker, "_call_ollama", slow)
+    monkeypatch.setattr(OllamaWorker, "_encode_image", lambda self, path: "x")
+    written = []
+    monkeypatch.setattr(window, "_write_metadata", lambda auto=False: written.append(1))
+    window._refresh_timer.stop()
+    window.backend_combo.setCurrentIndex(0)
+    window._refresh_timer.stop()
+    window.model_combo.addItem("m")
+    window.auto_write_check.setChecked(True)
+
+    window._start_processing()
+    assert started.wait(5)
+    window._clear_all()
+    new = PhotoItem("/y/new.jpg", "new.jpg", status="done",
+                    metadata=PhotoMetadata(title="New"))
+    window._on_file_load_finished([new, PhotoItem("/y/2.jpg", "2.jpg")])
+    assert "Stopping" in window.status_label.text()
+    assert window.generate_btn.isHidden()  # one batch at a time
+    release.set()
+    qtbot.waitUntil(lambda: window.worker is None, timeout=5000)
+
+    assert new.metadata.title == "New"
+    assert [p.status for p in window.photos] == ["done", "pending"]
+    assert len(calls) == 1 and not written
+    assert not window.generate_btn.isHidden() and window.stop_btn.isEnabled()
+
+    # and the next batch works as usual
+    window._start_processing()
+    qtbot.waitUntil(lambda: window.worker is None, timeout=5000)
+    assert window.photos[1].metadata.title == "Old"
+    assert written
+
+
+def test_clear_all_drops_posts_being_written(window):
+    finish(window, 0, "A")
+    window._posts_photo = window.photos[0]
+    window._clear_all()
+    window._on_posts_result(0, PhotoMetadata(posts={"instagram": "x"}))
+    assert window.photos == [] and window.results_table.rowCount() == 0

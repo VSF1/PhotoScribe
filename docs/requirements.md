@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.4, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.5, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -36,7 +36,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 
 | ID | Requirement |
 |---|---|
-| F14 | Let the user edit every generated field before it is written. |
+| F14 | Let the user edit every generated field before it is written, starting as soon as each photo is finished. |
 | F15 | Export results to CSV and import edited results. |
 | F16 | Save prompt presets, and folder rules that apply a preset or keyword list. |
 
