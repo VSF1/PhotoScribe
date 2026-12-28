@@ -89,7 +89,7 @@ if errorlevel 1 (
     echo  Download from: https://ollama.com/download
     echo.
     echo  After installing, open a new command prompt and run:
-    echo    ollama pull gemma3:12b
+    echo    ollama pull gemma4:12b-it-qat
     echo.
 ) else (
     echo  [OK] Ollama found
