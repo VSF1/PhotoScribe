@@ -37,7 +37,7 @@ On GitHub, the **Run Tests** workflow covers Linux, macOS and Windows, but only 
 | Shared prompt text | Edit the file in `prompt_skills/`, after checking it is [in use](architecture.md#what-goes-into-the-prompt) |
 | How metadata is written | Change `_embedded_args()` for photos and `_write_sidecar()` for sidecars, and test both |
 | Keyword matching | Change `keyword_tree.py` and test it with `tests/test_keyword_tree.py` |
-| Colours | Edit both `.qss` files |
+| Colours | Edit both `.qss` files. In code, use `set_tone()` for text instead of a colour. A test checks that labels are readable in both themes |
 | A file the app loads | Add it to `datas` in all three `.spec` files |
 
 Use `ComboBox` rather than `QComboBox` for menus so the arrow is drawn. A test checks this.

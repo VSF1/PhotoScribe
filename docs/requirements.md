@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.3, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.4, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -80,4 +80,4 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 ## Known gaps
 
 - The OpenAI API option sends photos to a cloud service. This conflicts with the "no data leaves your machine" promise in the README and with the CONTRIBUTING rule against cloud services, both inherited from upstream.
-- If the configured server doesn't answer, the app also tries the default local ports, but it doesn't change the backend menu. When it connects to the other kind of server, generation fails until the user picks the matching backend.
+- If the configured server doesn't answer, the app also tries the default local ports, and changes the backend menu to match the server it finds.

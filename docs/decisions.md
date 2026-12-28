@@ -106,7 +106,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Why.** It allows a light theme as well as a dark one.
 
-**Cost.** Upstream style changes must be copied into both files by hand. Some widgets still set their own colours in code, so they look the same in both themes.
+**Cost.** Upstream style changes must be copied into both files by hand. Colours set in the code don't change with the theme, so text gets its colour through `set_tone()`. The exceptions are the status text in the photo list and the copy icons.
 
 ## 12. Leave fields alone if they weren't generated
 

@@ -2,6 +2,16 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.4] — 2026-12-28
+
+### Fixed
+- In the light theme, the photo preview in Results, the row stripes in both photo lists and the highlight on the copy buttons are now light. They were always dark.
+- Labels, hints and messages are easier to read, mainly in the light theme, where many were pale text on light grey.
+- Status dots and the connection badge show their colours again, in both themes.
+- Write Metadata and Stop look disabled when they are.
+- **Changing the backend or pressing Refresh no longer freezes the window.** Looking for models could lock it for up to 18 seconds if a server did not answer. It now runs in the background, and the badge shows that it is looking.
+- **The backend menu changes to match the server found.** If the chosen server did not answer, the app could connect to the other local one without changing the menu, and generating then failed.
+
 ## [1.8.5.3] — 2026-12-28
 
 ### Changed

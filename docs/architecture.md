@@ -54,7 +54,7 @@ All of these are in `photoscribe.py`.
 
 ## Threads
 
-The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. `OllamaWorker` also uses one helper thread to prepare the next image while the model works on the current one.
+The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. Short network lookups (models and place names) use a plain Python thread in the same way. `OllamaWorker` also uses one helper thread to prepare the next image while the model works on the current one.
 
 On close, the window asks for confirmation if a write is running, saves settings and results, cancels the workers and waits up to four seconds for each. If one still won't stop, the process exits at once, because Qt aborts when a running thread is destroyed.
 
