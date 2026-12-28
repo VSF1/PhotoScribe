@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.5"
+APP_VERSION = "1.8.5.6"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -852,6 +852,22 @@ def load_prompt_skills(skills_dir="prompt_skills", log=None):
             except Exception as e:
                 log(f"Could not load prompt skill '{filename}': {e}")
     return skills
+
+
+def format_duration(seconds):
+    """45s, 1m 30s, 1h 30m 10s"""
+    m, s = divmod(int(round(seconds)), 60)
+    h, m = divmod(m, 60)
+    if h:
+        return f"{h}h {m}m {s}s"
+    return f"{m}m {s}s" if m else f"{s}s"
+
+
+def format_seconds(seconds):
+    """Exact seconds, with the readable form from a minute up:
+    8.2s, 90.4s (1m 30s)"""
+    text = f"{seconds:.1f}s"
+    return f"{text} ({format_duration(seconds)})" if seconds >= 60 else text
 
 
 def find_models(url, api_key=""):
@@ -1834,7 +1850,7 @@ class OllamaWorker(QThread):
                     elapsed = time.monotonic() - photo_start
                     per_photo_times.append(elapsed)
                     self.result.emit(i, meta)
-                    self.log_message.emit(f"Done: {photo.filename} ({elapsed:.1f}s)")
+                    self.log_message.emit(f"Done: {photo.filename} in {format_seconds(elapsed)}")
 
                 except requests.exceptions.ConnectionError:
                     self.log_message.emit("Connection failed — is your AI backend running?")
@@ -1855,7 +1871,8 @@ class OllamaWorker(QThread):
         if self.batch_processed:
             self.log_message.emit(
                 f"Batch complete: {self.batch_processed} photos in "
-                f"{self.batch_total_time:.1f}s (avg {self.batch_avg_time:.1f}s)"
+                f"{format_seconds(self.batch_total_time)}, "
+                f"average {format_seconds(self.batch_avg_time)} per photo"
             )
 
         self.finished_all.emit()
@@ -5536,17 +5553,6 @@ class PhotoScribe(QMainWindow):
             self.log("Stopping...")
             self.status_label.setText("Stopping...")
 
-    @staticmethod
-    def _format_duration(seconds):
-        seconds = int(round(seconds))
-        if seconds < 60:
-            return f"{seconds}s"
-        m, s = divmod(seconds, 60)
-        if m < 60:
-            return f"{m}m {s:02d}s"
-        h, m = divmod(m, 60)
-        return f"{h}h {m:02d}m"
-
     def _on_progress(self, index, status):
         if self._discard_results or index < 0 or index >= len(self.photos):
             return
@@ -5585,7 +5591,7 @@ class PhotoScribe(QMainWindow):
             avg = (time.monotonic() - start) / self._gen_done
             eta = avg * (total - self._gen_done)
             self.status_label.setText(
-                f"Processing {self._gen_done}/{total} — ~{self._format_duration(eta)} left"
+                f"Processing {self._gen_done}/{total} — ~{format_duration(eta)} left"
             )
 
     def _on_finished(self):
@@ -5610,7 +5616,8 @@ class PhotoScribe(QMainWindow):
         if self.worker and getattr(self.worker, "batch_processed", 0):
             total_t = self.worker.batch_total_time
             avg_t = self.worker.batch_avg_time
-            timing = f" in {total_t:.1f}s (avg {avg_t:.1f}s)"
+            timing = (f" in {format_seconds(total_t)}, "
+                      f"average {format_seconds(avg_t)} per photo")
 
         self.status_label.setText(
             f"Finished: {done} processed, "
