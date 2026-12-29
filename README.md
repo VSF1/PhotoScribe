@@ -116,6 +116,10 @@ You can generate and export metadata without ExifTool, but you won't be able to 
 
 You can also **Export CSV** to review or bulk-edit a whole batch in a spreadsheet, then **Import CSV** to load your edits back in. Double-click any processed photo in the list to jump straight to its entry in the Results tab.
 
+**To process a single photo,** right-click it in the list and choose *Generate for this photo*, or *Regenerate this photo* if it's already done. Only that photo is processed, and with auto-write on, only that photo is written. *Generate Metadata* works through every photo that isn't done yet.
+
+**PhotoScribe remembers what it has processed,** even after you write the metadata, clear the list or close the app. Add the folder again and those photos come back as done, with their results, so only new ones are processed. The record is a hidden file called `.photoscribe_progress.json` in each photo folder. Delete it to start that folder from scratch.
+
 ![Reviewing results with the photo preview](screenshot-results.png)
 
 ### Supported formats
@@ -214,6 +218,8 @@ Try it on a few copies first and check the result in Lightroom. There is a sampl
 
 If you have a separate machine with a large GPU (or a Spark), PhotoScribe can connect to Ollama running there instead of locally. Change the URL field in the Settings tab from `http://localhost:11434` to your server's IP, e.g. `http://192.168.1.50:11434`. Set `OLLAMA_HOST=0.0.0.0` on the remote machine and restart Ollama.
 
+PhotoScribe saves the address once it connects. If your server doesn't answer, it uses a local one if it finds one, but keeps your address and tries it again at the next start.
+
 ---
 
 ## Tips
@@ -233,6 +239,9 @@ Ollama isn't running. Click the Ollama icon in your menu bar to start it, or rei
 
 **No models appear in the dropdown**
 You haven't pulled a model yet. Open Terminal and run `ollama pull gemma4:12b-it-qat` (or `gemma4:e4b-it-qat` for a smaller one). PhotoScribe will detect it automatically — click Refresh next to the model dropdown.
+
+**"API key not saved"**
+The key is kept in your system's keyring, not in a file. The Log tab gives the reason. If the `keyring` package is missing, run `install.bat` or `install.sh` again. Until then, the key works only until you close PhotoScribe.
 
 **"ExifTool required" dialog**
 Click the "Download Installer" button in the dialog — it takes you straight to the ExifTool macOS package. Install it, restart PhotoScribe, and the warning won't appear again.

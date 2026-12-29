@@ -2,6 +2,20 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.8] — 2026-12-29
+
+### Changed
+- **Processed photos are remembered.** The record is now kept after writing and after *Clear All*, so photos you add again come back as done and Generate skips them. It used to be deleted, so with auto-write on nothing was ever remembered. To process a photo again, right-click it and choose *Regenerate*. To forget a whole folder, delete its hidden `.photoscribe_progress.json`.
+- Each folder now has its own record, updated as each photo finishes, so a crash loses at most the photo in progress. Records from earlier versions are still read.
+- The right-click menu says *Generate for this photo* when the photo hasn't been processed yet.
+
+### Fixed
+- **Regenerating one photo processes only that photo.** It used to continue with every unprocessed photo in the list.
+- **Auto-write only writes the photos just processed.** It used to write every finished photo in the list again.
+- Adding photos from a folder already in the list no longer undoes edits made since its last save.
+- **Your server address is no longer lost when the server doesn't answer.** PhotoScribe then uses a local server if it finds one, and used to save that address over yours. Yours is now kept and tried again at the next start. The address is also saved as soon as it connects, not only when the app closes.
+- **An API key that can't be saved is now reported in the status bar**, not only in the Log tab. If the `keyring` package is missing, the message says how to install it.
+
 ## [1.8.5.7] — 2026-12-28
 
 ### Added

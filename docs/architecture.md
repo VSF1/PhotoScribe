@@ -61,12 +61,13 @@ On close, the window asks for confirmation if a write is running, saves settings
 ## Generating metadata
 
 1. The window collects its options in `_worker_settings()`. Generate and Write posts both use it.
-2. If the user chose to skip finished photos, the worker reads them in bulk and leaves them out.
+2. The worker takes every photo that isn't done, or only those in `force_paths` when the user picked one. If the user chose to skip photos that already have metadata, it reads them in bulk and leaves them out.
 3. The image is converted to JPEG and reduced to 512, 1024 or 2048 pixels on its longest side. RAW files use their embedded preview when it is large enough.
 4. `_build_prompt()` assembles the text for that photo.
 5. The worker calls `/api/chat` for Ollama, or `/v1/chat/completions` for the other backends, with a JSON schema for the answer. If the server rejects an optional setting, the request is retried without it.
 6. `_parse_response()` reads the JSON and repairs common mistakes. An unusable answer is retried once with twice the token limit.
-7. Keywords are cleaned and matched to the vocabulary, face-tag names are added, and the words are translated to the Lightroom keyword list if there is one. The result goes to the window.
+7. Keywords are cleaned and matched to the vocabulary, face-tag names are added, and the words are translated to the Lightroom keyword list if there is one. The result goes to the window, which records it in the folder's progress file.
+8. With auto-write on, the window then writes the photos finished in this run (`_run_photos`), not the whole list.
 
 ### What goes into the prompt
 
@@ -138,8 +139,18 @@ Before each run, the window reloads the file if it has changed. In strict mode, 
 | API key | The system keyring, through `secret_store.py`. Settings only record that there is one |
 | Settings, presets, vocabulary | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store |
 | Lightroom keyword list | The exported file, where the user saved it. Settings hold only its path |
-| Results in progress | `.photoscribe_progress.json` in the first photo's folder |
+| Processed photos and their results | `.photoscribe_progress.json` in each photo's folder. See below |
 | Final metadata | The photo or its `.xmp` sidecar |
+
+### Progress files
+
+`_save_progress()` runs as each photo finishes, and again after writing, on Clear All and on closing. It merges with the existing file, so photos that aren't loaded stay on record, and replaces the file in one step. Nothing is created in a folder without processed photos.
+
+`_load_progress()` matches photos by full path, ignoring slash direction and, on Windows, case. A photo that is moved or renamed is treated as new. Up to 1.8.5.7 one file in the first photo's folder covered all subfolders. Those are still read when that folder is loaded.
+
+### Server address
+
+`ollama_url` is saved when a server answers and when the app closes. If a local server stands in for the user's own, `_own_url` holds the user's address and is saved instead. Typing an address or changing the backend clears it.
 
 ## Network use
 

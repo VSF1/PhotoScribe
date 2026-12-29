@@ -1,4 +1,6 @@
 """The API key goes in the system keyring, never in the settings file."""
+import sys
+
 import keyring
 import pytest
 
@@ -85,3 +87,12 @@ def test_keyring_is_left_alone_without_a_key(settings, monkeypatch):
         monkeypatch.setattr(keyring, name, lambda *a: calls.append(a))
     photoscribe.PhotoScribe()._save_settings()
     assert calls == []
+
+
+def test_missing_keyring_package_is_explained(settings, monkeypatch):
+    monkeypatch.setitem(sys.modules, "keyring", None)
+    w = photoscribe.PhotoScribe()
+    w.api_key_edit.setText("sk-new")
+    w._save_settings()
+    assert "pip install keyring" in w.log_text.toPlainText()
+    assert "not saved" in w.status_label.text()

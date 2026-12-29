@@ -19,6 +19,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 | [13](#13-add-a-fourth-number-to-the-upstream-version) | Add a fourth number to the upstream version | Fork |
 | [14](#14-translate-keywords-in-code-from-lightrooms-export) | Translate keywords in code, from Lightroom's export | Fork |
 | [15](#15-keep-the-api-key-in-the-system-keyring) | Keep the API key in the system keyring | Fork |
+| [16](#16-keep-the-record-of-processed-photos) | Keep the record of processed photos | Fork |
 
 ## 1. Run the AI locally by default
 
@@ -141,3 +142,11 @@ The main design choices, with their reasons and costs. The reasons come from the
 **Why.** The settings file is plain text, so any backup or program that read it would have the key.
 
 **Cost.** One more dependency, which needs its backends and metadata included in packaged builds. Some Linux systems have no keyring, and a locked one may ask for a password. The app only opens the keyring if a key was saved.
+
+## 16. Keep the record of processed photos
+
+**Decision.** Keep a progress file in each photo folder, also after the metadata is written and after Clear All. Upstream deleted it in both cases.
+
+**Why.** Users add the same folder again as it grows, and expect only the new photos to be processed. With auto-write on, the record was deleted at the end of every run. A file beside the photos stays with its folder and needs no database.
+
+**Cost.** A small hidden file stays in each folder. Photos that are moved or renamed count as new, and a folder that can't be written to isn't remembered. Starting over means regenerating the photos or deleting the file.
