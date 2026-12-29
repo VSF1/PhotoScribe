@@ -54,7 +54,9 @@ All of these are in `photoscribe.py`.
 
 ## Threads
 
-The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. Short network lookups (models and place names) use a plain Python thread in the same way. `OllamaWorker` also uses one helper thread to prepare the next image while the model works on the current one.
+The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. Short network lookups (models and place names) use a plain Python thread in the same way. `OllamaWorker` prepares the next image on a helper thread while the model works on the current one. With *Parallel photos* above 1, it generates that many photos at once on a thread pool, each through `_generate_one()`. What belongs to a single call (its token budget and speed) is kept per thread, and shared counters are changed under a lock. Results can then arrive in any order, so the window finds each photo by its index.
+
+Writing has its own thread, `MetadataWriteWorker`. It can run while photos are generated, but only one runs at a time.
 
 On close, the window asks for confirmation if a write is running, saves settings and results, cancels the workers and waits up to four seconds for each. If one still won't stop, the process exits at once, because Qt aborts when a running thread is destroyed.
 
@@ -67,7 +69,7 @@ On close, the window asks for confirmation if a write is running, saves settings
 5. The worker calls `/api/chat` for Ollama, or `/v1/chat/completions` for the other backends, with a JSON schema for the answer. If the server rejects an optional setting, the request is retried without it.
 6. `_parse_response()` reads the JSON and repairs common mistakes. An unusable answer is retried once with twice the token limit.
 7. Keywords are cleaned and matched to the vocabulary, face-tag names are added, and the words are translated to the Lightroom keyword list if there is one. The result goes to the window, which records it in the folder's progress file.
-8. With auto-write on, the window then writes the photos finished in this run (`_run_photos`), not the whole list.
+8. With auto-write on, each finished photo joins `_write_queue`, and `_continue_auto_write()` writes what is waiting whenever no other write is running. When the run ends, photos edited since they were written, and photos that failed, are written once more. Then one summary is shown. Only photos from this run (`_run_photos`) are written. With auto-write off, nothing is written until the user asks.
 
 ### What goes into the prompt
 

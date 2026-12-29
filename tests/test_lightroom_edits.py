@@ -83,7 +83,7 @@ def test_sidecar_keeps_edits(raw, name, append):
     kept = values(after)
     assert {k: kept.get(k) for k in EDITS} == EDITS
     assert "<rdf:li>new</rdf:li>" in after
-    assert w.without_edits == 0
+    assert w.without_edits == []
 
 
 @needs_exiftool
@@ -119,7 +119,7 @@ def test_sidecar_backup_is_the_file_before_the_first_write(raw):
 
 @needs_exiftool
 def test_sidecar_without_edits_is_counted_and_not_backed_up(raw):
-    assert write(raw, backup=True).without_edits == 1
+    assert write(raw, backup=True).without_edits == [str(raw)]
     assert sorted(f.name for f in raw.parent.iterdir()) == ["a.cr2", "a.xmp"]
 
 
@@ -130,7 +130,7 @@ def test_warning_about_missing_edits(qtbot, monkeypatch, count):
                         lambda *a: shown.append(a[2]))
     w = PhotoScribe()
     qtbot.addWidget(w)
-    w._write_worker = type("Worker", (), {"without_edits": count})()
+    w._write_worker = type("Worker", (), {"without_edits": ["x"] * count})()
     w._on_write_finished(2, 0)
     assert ("Save Metadata to File" in shown[0]) == bool(count)
     assert ("Save Metadata to File" in w.log_text.toPlainText()) == bool(count)

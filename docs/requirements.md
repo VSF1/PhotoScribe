@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.10, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.11, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -31,6 +31,8 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F11  | Write optional social posts and alt text. These are never stored in the photo.                                                                                                                                     |
 | F12  | Optionally skip photos that already have a title, a caption and keywords.                                                                                                                                          |
 | F12a | Process every photo that isn't done, or only the one the user picks. Automatic writing covers only the photos processed in that run.                                                                               |
+| F12b | With automatic writing on, write each photo as soon as it is generated, while others are processed. Write it again at the end if it was edited since. With it off, write only on request.                          |
+| F12c | Let the user choose how many photos are generated at once, from 1 (the default) to 8.                                                                                                                              |
 | F13  | Recommend a model that fits the computer's memory, and warn when generation is very slow.                                                                                                                          |
 
 ### Reviewing and exchanging

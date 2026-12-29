@@ -85,7 +85,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.10"
+APP_VERSION = "1.8.5.11"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -976,9 +976,14 @@ class OllamaWorker(QThread):
                  exif_date=False, has_manual_date=False,
                  file_style="catalogue", post_targets=None, first_person=False,
                  posts_only=False, skip_complete=False, force_paths=None,
-                 keyword_tree=None, strict_keywords=False):
+                 keyword_tree=None, strict_keywords=False, parallel=1):
         super().__init__()
         self.photos = photos
+        # How many photos are at the model at once
+        self.parallel = max(1, int(parallel))
+        self._at_once = 1  # the same, but never more than there are photos
+        self._lock = threading.Lock()
+        self._local = threading.local()  # what belongs to one photo's call
         self.model = model
         self.prompt = prompt
         self.context = context
@@ -1028,7 +1033,6 @@ class OllamaWorker(QThread):
         self.keyword_tree = keyword_tree
         self.strict_keywords = strict_keywords and keyword_tree is not None
         self._unmatched = {}  # word -> times seen, for the summary
-        self._last_rate = None
         self._logged_no_location = False
         self.generate_title = generate_title
         self.generate_caption = generate_caption
@@ -1040,6 +1044,20 @@ class OllamaWorker(QThread):
 
     def cancel(self):
         self._cancelled = True
+
+    # (tokens, seconds) of the last call. Photos are generated on several
+    # threads, so each one has its own.
+    @property
+    def _last_rate(self):
+        return getattr(self._local, "rate", None)
+
+    @_last_rate.setter
+    def _last_rate(self, value):
+        self._local.rate = value
+
+    def _token_budget(self):
+        """Tokens the current call may use: more when it is a retry."""
+        return self.max_tokens * getattr(self._local, "budget_factor", 1)
 
     def _apply_existing_text(self, photo, meta):
         """When keeping, the existing title/caption is what stays on the file,
@@ -1395,7 +1413,8 @@ class OllamaWorker(QThread):
                 key = word.lower()
                 if meanings:
                     key += f" (could be {' or '.join(meanings)})"
-                self._unmatched[key] = self._unmatched.get(key, 0) + 1
+                with self._lock:
+                    self._unmatched[key] = self._unmatched.get(key, 0) + 1
         return out
 
     def _log_unmatched(self):
@@ -1543,7 +1562,8 @@ class OllamaWorker(QThread):
         tokens, secs = self._last_rate
         if tokens < self._SLOW_MIN_TOKENS or secs <= 0:
             return
-        rate = tokens / secs
+        # Photos generated at once share the computer, so each is slower
+        rate = tokens / secs * self._at_once
         if rate >= self._SLOW_TOKENS_PER_SEC:
             return
         OllamaWorker._slow_warned = True
@@ -1606,7 +1626,7 @@ class OllamaWorker(QThread):
             "format": self._schema()["schema"],
             "options": {
                 "temperature": 0.3,
-                "num_predict": self.max_tokens,
+                "num_predict": self._token_budget(),
             },
             # Ollama's switch for the same problem the OpenAI path solves with
             # reasoning_effort: stop the model burning num_predict on a
@@ -1653,7 +1673,7 @@ class OllamaWorker(QThread):
                 }
             ],
             "temperature": 0.3,
-            "max_tokens": self.max_tokens,
+            "max_tokens": self._token_budget(),
             "stream": False,
             "think": False,
             # Turn off "thinking". Reasoning models (Gemma 4 et al) spend their
@@ -1699,7 +1719,129 @@ class OllamaWorker(QThread):
             )
         return content or msg.get("reasoning_content", "")
 
+    def _generate_one(self, i, photo, img_b64, call_fn):
+        """Generate and report one photo. Returns the seconds it took, or None
+        if it failed. Runs on several threads at once when `parallel` > 1."""
+        name = f"{photo.filename}: " if self._at_once > 1 else ""
+
+        def log(message):
+            self.log_message.emit(name + message)
+
+        # Call the AI model with current image
+        try:
+            photo_start = time.monotonic()
+
+            # Read face tags if enabled
+            face_tags = []
+            if self.use_face_tags:
+                face_tags = MetadataWriter.read_face_tags(photo.filepath)
+            full_prompt = self._build_prompt(photo=photo, face_tags=face_tags)
+
+            log(f"Sending to {self.model}...")
+            # Call the model, retrying once if it returns nothing usable.
+            meta = None
+            last_reason = "no response"
+            for attempt in range(2):
+                if self._cancelled:
+                    break
+                if attempt > 0:
+                    # Retrying with the identical budget just reproduces
+                    # a truncated answer, so give the retry more room.
+                    self._local.budget_factor = 2
+                    log(
+                        "Empty/unparseable response — retrying with a "
+                        f"larger token budget ({self._token_budget()})..."
+                    )
+                try:
+                    response_text = call_fn(img_b64, full_prompt)
+                except RuntimeError as e:
+                    last_reason = str(e)
+                    log(f"Model call failed: {e}")
+                    continue
+                finally:
+                    self._local.budget_factor = 1
+                log(
+                    f"Response received ({len(response_text)} chars)"
+                )
+
+                if not (response_text or "").strip():
+                    last_reason = "the model returned an empty response"
+                    continue
+
+                data = self._parse_response(response_text)
+                if data is None:
+                    last_reason = "the response wasn't valid JSON"
+                    # Log the raw response so a failure is diagnosable
+                    snippet = response_text.strip().replace("\n", " ")
+                    if len(snippet) > 800:
+                        snippet = snippet[:800] + "…"
+                    log(f"Raw response was: {snippet}")
+                    continue
+
+                posts = {}
+                raw_posts = data.get("posts")
+                if isinstance(raw_posts, dict):
+                    for pid in self.post_targets:
+                        val = raw_posts.get(pid)
+                        if val is not None and str(val).strip():
+                            posts[pid] = str(val).strip()
+                if self.posts_only and not posts:
+                    last_reason = "the response had no posts in it"
+                    continue
+                missing = [POST_TARGET_LABELS[pid] for pid in self.post_targets
+                           if pid not in posts]
+                if missing:
+                    log(
+                        f"No post returned for: {', '.join(missing)}")
+                if self.posts_only:
+                    meta = PhotoMetadata(posts=posts)
+                else:
+                    meta = PhotoMetadata(
+                        title=str(data.get("title") or "").strip()
+                        if self.generate_title else "",
+                        caption=str(data.get("caption") or "").strip()
+                        if self.generate_caption else "",
+                        keywords=self._clean_keywords(
+                            data.get("keywords") or [],
+                            extra_keywords=face_tags)
+                        if self.generate_keywords else [],
+                        posts=posts,
+                        skipped_fields=self._unwanted_fields(),
+                    )
+                    if (self.strict_keywords and not meta.keywords
+                            and self.generate_keywords
+                            and (data.get("keywords") or face_tags)):
+                        # Nothing matched. Don't let the write blank
+                        # the keywords already in the file.
+                        meta.skipped_fields.append("keywords")
+                self._check_speed()
+                break
+
+            if meta is None:
+                raise ValueError(
+                    f"Couldn't read metadata — {last_reason}. "
+                    f"Try a different model, or increase Keyword density."
+                )
+
+            if not self.posts_only:
+                self._apply_existing_text(photo, meta)
+
+            elapsed = time.monotonic() - photo_start
+            self.result.emit(i, meta)
+            self.log_message.emit(f"Done: {photo.filename} in {format_seconds(elapsed)}")
+            return elapsed
+
+        except requests.exceptions.ConnectionError:
+            log("Connection failed — is your AI backend running?")
+            self.result.emit(i, "Cannot connect to AI backend. Check the URL and that it's running.")
+        except Exception as e:
+            tb_str = traceback.format_exc()
+            self.log_message.emit(f"Error processing {photo.filename}:\n{tb_str}")
+            self.result.emit(i, f"Error: {e}")
+        return None
+
     def run(self):
+        from collections import deque
         from concurrent.futures import ThreadPoolExecutor
 
         if self.backend == "ollama":
@@ -1738,155 +1880,51 @@ class OllamaWorker(QThread):
 
         batch_start = time.monotonic()
         per_photo_times = []
+        waiting = iter(pending)
+        ready = deque()  # (index, photo, image being prepared)
 
-        with ThreadPoolExecutor(max_workers=1) as executor:
-            # Pre-encode the first image
-            next_future = None
-            next_idx = 0
+        def prepare_next(encoder):
+            for i, photo in waiting:
+                self.progress.emit(i, "processing")
+                self.log_message.emit(f"Processing: {photo.filename}")
+                ready.append(
+                    (i, photo, encoder.submit(self._encode_image, photo.filepath)))
+                break
 
-            if pending:
-                idx0, photo0 = pending[0]
-                self.progress.emit(idx0, "processing")
-                self.log_message.emit(f"Processing: {photo0.filename}")
-                next_future = executor.submit(self._encode_image, photo0.filepath)
-
-            for pos, (i, photo) in enumerate(pending):
-                if self._cancelled:
-                    break
-
-                # Get the pre-encoded image for this iteration
+        def work(encoder):
+            """Generate photos one after another until none are left."""
+            while True:
+                with self._lock:
+                    if self._cancelled or not ready:
+                        return
+                    i, photo, image = ready.popleft()
+                    # Prepare another image while the model works on this one
+                    prepare_next(encoder)
                 try:
-                    img_b64 = next_future.result()
+                    img_b64 = image.result()
                 except Exception as e:
                     self.log_message.emit(f"Error: {e}")
                     self.result.emit(i, str(e))
-                    # Start encoding next if available
-                    if pos + 1 < len(pending):
-                        next_i, next_photo = pending[pos + 1]
-                        self.progress.emit(next_i, "processing")
-                        self.log_message.emit(f"Processing: {next_photo.filename}")
-                        next_future = executor.submit(self._encode_image, next_photo.filepath)
                     continue
+                elapsed = self._generate_one(i, photo, img_b64, call_fn)
+                if elapsed is not None:
+                    with self._lock:
+                        per_photo_times.append(elapsed)
 
-                # Start encoding the NEXT image while we call the AI
-                if pos + 1 < len(pending):
-                    next_i, next_photo = pending[pos + 1]
-                    self.progress.emit(next_i, "processing")
-                    self.log_message.emit(f"Processing: {next_photo.filename}")
-                    next_future = executor.submit(self._encode_image, next_photo.filepath)
-
-                # Call the AI model with current image
-                try:
-                    photo_start = time.monotonic()
-
-                    # Read face tags if enabled
-                    face_tags = []
-                    if self.use_face_tags:
-                        face_tags = MetadataWriter.read_face_tags(photo.filepath)
-                    full_prompt = self._build_prompt(photo=photo, face_tags=face_tags)
-
-                    self.log_message.emit(f"Sending to {self.model}...")
-                    # Call the model, retrying once if it returns nothing usable.
-                    meta = None
-                    last_reason = "no response"
-                    base_max_tokens = self.max_tokens
-                    for attempt in range(2):
-                        if self._cancelled:
-                            break
-                        if attempt > 0:
-                            # Retrying with the identical budget just reproduces
-                            # a truncated answer, so give the retry more room.
-                            self.max_tokens = base_max_tokens * 2
-                            self.log_message.emit(
-                                "Empty/unparseable response — retrying with a "
-                                f"larger token budget ({self.max_tokens})..."
-                            )
-                        try:
-                            response_text = call_fn(img_b64, full_prompt)
-                        except RuntimeError as e:
-                            last_reason = str(e)
-                            self.log_message.emit(f"Model call failed: {e}")
-                            continue
-                        finally:
-                            self.max_tokens = base_max_tokens
-                        self.log_message.emit(
-                            f"Response received ({len(response_text)} chars)"
-                        )
-
-                        if not (response_text or "").strip():
-                            last_reason = "the model returned an empty response"
-                            continue
-
-                        data = self._parse_response(response_text)
-                        if data is None:
-                            last_reason = "the response wasn't valid JSON"
-                            # Log the raw response so a failure is diagnosable
-                            snippet = response_text.strip().replace("\n", " ")
-                            if len(snippet) > 800:
-                                snippet = snippet[:800] + "…"
-                            self.log_message.emit(f"Raw response was: {snippet}")
-                            continue
-
-                        posts = {}
-                        raw_posts = data.get("posts")
-                        if isinstance(raw_posts, dict):
-                            for pid in self.post_targets:
-                                val = raw_posts.get(pid)
-                                if val is not None and str(val).strip():
-                                    posts[pid] = str(val).strip()
-                        if self.posts_only and not posts:
-                            last_reason = "the response had no posts in it"
-                            continue
-                        missing = [POST_TARGET_LABELS[pid] for pid in self.post_targets
-                                   if pid not in posts]
-                        if missing:
-                            self.log_message.emit(
-                                f"No post returned for: {', '.join(missing)}")
-                        if self.posts_only:
-                            meta = PhotoMetadata(posts=posts)
-                        else:
-                            meta = PhotoMetadata(
-                                title=str(data.get("title") or "").strip()
-                                if self.generate_title else "",
-                                caption=str(data.get("caption") or "").strip()
-                                if self.generate_caption else "",
-                                keywords=self._clean_keywords(
-                                    data.get("keywords") or [],
-                                    extra_keywords=face_tags)
-                                if self.generate_keywords else [],
-                                posts=posts,
-                                skipped_fields=self._unwanted_fields(),
-                            )
-                            if (self.strict_keywords and not meta.keywords
-                                    and self.generate_keywords
-                                    and (data.get("keywords") or face_tags)):
-                                # Nothing matched. Don't let the write blank
-                                # the keywords already in the file.
-                                meta.skipped_fields.append("keywords")
-                        self._check_speed()
-                        break
-
-                    if meta is None:
-                        raise ValueError(
-                            f"Couldn't read metadata — {last_reason}. "
-                            f"Try a different model, or increase Keyword density."
-                        )
-
-                    if not self.posts_only:
-                        self._apply_existing_text(photo, meta)
-
-                    elapsed = time.monotonic() - photo_start
-                    per_photo_times.append(elapsed)
-                    self.result.emit(i, meta)
-                    self.log_message.emit(f"Done: {photo.filename} in {format_seconds(elapsed)}")
-
-                except requests.exceptions.ConnectionError:
-                    self.log_message.emit("Connection failed — is your AI backend running?")
-                    self.result.emit(i, "Cannot connect to AI backend. Check the URL and that it's running.")
-                except Exception as e:
-                    tb_str = traceback.format_exc()
-                    self.log_message.emit(f"Error processing {photo.filename}:\n{tb_str}")
-                    self.result.emit(i, f"Error: {e}")
+        count = self._at_once = min(self.parallel, len(pending))
+        with ThreadPoolExecutor(max_workers=min(count, 4)) as encoder:
+            for _ in range(count):
+                prepare_next(encoder)
+            if count == 1:
+                work(encoder)
+            else:
+                self.log_message.emit(f"Generating {count} photos at a time")
+                with ThreadPoolExecutor(max_workers=count) as pool:
+                    for job in [pool.submit(work, encoder) for _ in range(count)]:
+                        job.result()
+            for i, _, image in ready:  # stopped before these were sent
+                image.cancel()
+                self.progress.emit(i, "pending")
 
         self._log_unmatched()
 
@@ -1894,7 +1932,10 @@ class OllamaWorker(QThread):
         self.batch_total_time = time.monotonic() - batch_start
         self.batch_processed = len(per_photo_times)
         self.batch_avg_time = (
-            sum(per_photo_times) / len(per_photo_times) if per_photo_times else 0.0
+            0.0 if not per_photo_times
+            # Overlapping photos: what counts is how often one is finished
+            else self.batch_total_time / len(per_photo_times) if count > 1
+            else sum(per_photo_times) / len(per_photo_times)
         )
         if self.batch_processed:
             self.log_message.emit(
@@ -2606,7 +2647,8 @@ class MetadataWriteWorker(QThread):
         self.adobe_naming = adobe_naming
         # {filepath: (lat, lon)} — only written to files with no GPS yet
         self.gps_by_file = gps_by_file or {}
-        self.without_edits = 0  # sidecars written that hold no Lightroom edits
+        self.written = []  # paths written without an error
+        self.without_edits = []  # sidecars' photos that hold no Lightroom edits
         self._cancelled = False
         self._proc = None
 
@@ -2720,6 +2762,7 @@ class MetadataWriteWorker(QThread):
                             raise RuntimeError(output_text)
 
                         success_count += 1
+                        self.written.append(filepath)
                         self.file_done.emit(
                             os.path.basename(filepath), True,
                             self._warnings_in(output_lines))
@@ -2786,8 +2829,9 @@ class MetadataWriteWorker(QThread):
                     backup=self.backup,
                 )
                 success_count += 1
-                self.without_edits += MetadataWriter.sidecar_lacks_edits(
-                    filepath, self.adobe_naming)
+                self.written.append(filepath)
+                if MetadataWriter.sidecar_lacks_edits(filepath, self.adobe_naming):
+                    self.without_edits.append(filepath)
                 self.file_done.emit(os.path.basename(filepath), True, "")
             except Exception as e:
                 error_count += 1
@@ -3236,6 +3280,20 @@ class PhotoScribe(QMainWindow):
         self.timeout_spinbox.setToolTip("Timeout in seconds for waiting for a response from the AI model.")
         model_layout.addWidget(self.timeout_spinbox, 4, 1)
 
+        self.parallel_label = QLabel("Parallel photos:")
+        model_layout.addWidget(self.parallel_label, 4, 2)
+        self.parallel_spinbox = QSpinBox()
+        self.parallel_spinbox.setRange(1, 8)
+        self.parallel_spinbox.setValue(1)
+        self.parallel_spinbox.setToolTip(
+            "How many photos are sent to the AI model at the same time.\n"
+            "1 is right for most computers running their own model. More can be\n"
+            "faster with the OpenAI API or a server with memory to spare.\n"
+            "The server must allow it too (OLLAMA_NUM_PARALLEL in Ollama).\n"
+            "Otherwise photos wait their turn there, and may reach the timeout.\n"
+            "A change applies from the next run.")
+        model_layout.addWidget(self.parallel_spinbox, 4, 3)
+
         model_layout.setColumnStretch(1, 1)
 
         settings_layout.addWidget(self.model_group)
@@ -3648,8 +3706,9 @@ class PhotoScribe(QMainWindow):
         )
         self.auto_write_check.setChecked(False)
         self.auto_write_check.setToolTip(
-            "When on, metadata is written to your files as soon as generation\n"
-            "finishes — useful for leaving a large folder to run unattended.\n"
+            "When on, each photo's metadata is written as soon as it is generated,\n"
+            "while the next photo is processed. Photos you edit in Results during\n"
+            "the run are written again at the end.\n"
             "Honours your backup, keyword and title/caption options."
         )
         checks_grid.addWidget(self.auto_write_check, 1, 0)
@@ -4100,6 +4159,8 @@ class PhotoScribe(QMainWindow):
         self._results_rows = []      # the photo on each row of the list
         self._results_photo = None   # the photo the user is looking at
         self._run_photos = []
+        self._write_worker = None
+        self._reset_auto_write()
         self._detail_metadata = None  # what the detail panel was filled from
         self._updating_detail = False
 
@@ -4284,6 +4345,7 @@ class PhotoScribe(QMainWindow):
         self._load_api_key()
         timeout = self.settings.value("timeout", "180")
         self.timeout_spinbox.setValue(int(timeout))
+        self.parallel_spinbox.setValue(int(self.settings.value("parallel", "1")))
         prompt = self.settings.value("prompt", "")
         if prompt:
             self.prompt_edit.setText(prompt)
@@ -4418,6 +4480,7 @@ class PhotoScribe(QMainWindow):
         self._save_url()
         self._save_api_key()
         self.settings.setValue("timeout", self.timeout_spinbox.value())
+        self.settings.setValue("parallel", self.parallel_spinbox.value())
         self.settings.setValue("prompt", self.prompt_edit.toPlainText())
         self.settings.setValue("backend", self.backend)
 
@@ -4523,7 +4586,7 @@ class PhotoScribe(QMainWindow):
 
     def closeEvent(self, event):
         writer = getattr(self, "_write_worker", None)
-        if writer is not None and writer.isRunning():
+        if (writer is not None and writer.isRunning()) or self._write_queue:
             reply = QMessageBox.question(
                 self, "Still writing metadata",
                 "PhotoScribe is still writing metadata to your files.\n\n"
@@ -4534,6 +4597,10 @@ class PhotoScribe(QMainWindow):
             if reply != QMessageBox.Yes:
                 event.ignore()
                 return
+        # Nothing that still arrives may start another write
+        self._reset_auto_write()
+        self._run_photos = []
+        self._discard_results = self.worker is not None
 
         self._save_settings()
         # Save progress if there are processed photos
@@ -4580,6 +4647,7 @@ class PhotoScribe(QMainWindow):
                 os.environ.get("OPENAI_API_KEY")
                 if self.backend == "openai_api" else None),
             timeout=self.timeout_spinbox.value(),
+            parallel=self.parallel_spinbox.value(),
             image_size=image_size_map.get(
                 self.image_size_combo.currentIndex(), 1024),
             prompt_skills=self._prompt_skills,
@@ -5630,6 +5698,7 @@ class PhotoScribe(QMainWindow):
         self.worker.start()
 
         self._run_photos = []  # finished in this run
+        self._auto_retry_done = False
         self._gen_start = time.monotonic()
         self._gen_total = len(pending)
         self._gen_done = 0
@@ -5663,6 +5732,10 @@ class PhotoScribe(QMainWindow):
             self.photos[index].status = "done"
             self._run_photos.append(self.photos[index])
             self._save_progress([self.photos[index]])  # in case of a crash
+            if self.auto_write_check.isChecked():
+                self._auto_writing = True
+                self._write_queue.append(self.photos[index])
+                self._continue_auto_write()
             self._refresh_results_table()  # ready to review straight away
         else:
             self.photos[index].status = "error"
@@ -5694,7 +5767,9 @@ class PhotoScribe(QMainWindow):
             # Any photos listed now came later: nothing to report or auto-write
             self._discard_results = False
             self.worker = None
+            self._run_photos = []
             self.status_label.setText("Ready")
+            self._continue_auto_write()
             return
 
         done = sum(1 for p in self.photos if p.status == "done")
@@ -5720,19 +5795,66 @@ class PhotoScribe(QMainWindow):
             )
 
         if done > 0:
-            self.write_btn.setEnabled(True)
             self.export_btn.setEnabled(True)
             self._refresh_results_table()
             self._save_progress()
 
         self.worker = None
 
-        # Auto-write to files if requested (unattended generate → write)
-        # Only this run's photos: the others were written before, or are
-        # waiting for the user to write them.
         if self._run_photos and self.auto_write_check.isChecked():
-            self.log("Auto-writing metadata to files...")
-            self._write_metadata(auto=True, photos=self._run_photos)
+            self._auto_writing = True  # may have been ticked during the run
+        self._continue_auto_write()
+
+    # ── Writing while generating ──
+    # Each finished photo is queued, and one MetadataWriteWorker at a time
+    # empties the queue while OllamaWorker goes on with the next photo.
+
+    def _reset_auto_write(self):
+        self._write_queue = []          # photos waiting to be written
+        self._auto_writing = False      # a summary is due when all is done
+        self._auto_retry_done = False
+        self._auto_written = {}         # path -> what was written to it
+        self._auto_without_edits = set()
+
+    @staticmethod
+    def _written_text(photo):
+        m = photo.metadata
+        return (m.title, m.caption, tuple(m.keywords))
+
+    def _continue_auto_write(self):
+        """Start the next write if one is due. Called when a photo is ready,
+        when a write ends and when generation ends."""
+        if getattr(self, "_write_worker", None) is not None:
+            return  # called again when it ends
+        if self._write_queue:
+            photos = list({p.filepath: p for p in self._write_queue}.values())
+            self._write_queue = []
+            if self._write_metadata(auto=True, photos=photos):
+                return
+        if self.worker is not None:
+            return  # still generating
+        if self._auto_writing:
+            # Once more for photos edited since, and for failed writes: a
+            # sidecar can be in use while the photo beside it is read.
+            left = [p for p in self._run_photos
+                    if p.status == "done" and p.metadata
+                    and self._auto_written.get(p.filepath) != self._written_text(p)]
+            if left and not self._auto_retry_done and self.auto_write_check.isChecked():
+                self._auto_retry_done = True
+                if self._write_metadata(auto=True, photos=left):
+                    return
+            written, failed = len(self._auto_written), len(
+                [p for p in left if p.filepath not in self._auto_written])
+            without_edits = self._auto_without_edits
+            self._reset_auto_write()
+            self._enable_write_btn()
+            if self._run_photos and (written or failed):
+                self._show_write_summary(written, failed, len(without_edits))
+            return
+        self._enable_write_btn()
+
+    def _enable_write_btn(self):
+        self.write_btn.setEnabled(bool(self._get_completed_photos()))
 
     # ── Results ──
 
@@ -5959,17 +6081,23 @@ class PhotoScribe(QMainWindow):
     # ── Write metadata ──
 
     def _write_metadata(self, auto=False, photos=None):
+        """Start writing. Returns True if a write was started."""
+        if getattr(self, "_write_worker", None) is not None:
+            self.status_label.setText("Wait for the current write to finish")
+            return False
         if not MetadataWriter.check_exiftool():
-            if not auto:
+            if auto:
+                self.log("ExifTool wasn't found, so nothing was written")
+            else:
                 self._show_exiftool_missing_dialog()
-            return
+            return False
 
         completed = [p for p in (self.photos if photos is None else photos)
                      if p.status == "done" and p.metadata]
         if not completed:
-            return
+            return False
         if not self._keyword_tree_ready():
-            return
+            return False
 
         # Translate here as well as when generating, so keywords typed in
         # Results, imported from CSV or generated earlier are covered too.
@@ -6028,16 +6156,17 @@ class PhotoScribe(QMainWindow):
                 QMessageBox.Yes
             )
             if reply != QMessageBox.Yes:
-                return
+                return False
 
         # Prepare items list
         items = [(p.filepath, p.metadata) for p in completed]
 
-        # Show progress
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setMaximum(len(items))
-        self.progress_bar.setValue(0)
-        self.status_label.setText("Writing metadata...")
+        # Show progress, unless it is showing the generation
+        if self.worker is None:
+            self.progress_bar.setVisible(True)
+            self.progress_bar.setMaximum(len(items))
+            self.progress_bar.setValue(0)
+            self.status_label.setText("Writing metadata...")
         self.write_btn.setEnabled(False)
 
         # Per-photo coordinates: a track match first, then the GPS fields.
@@ -6059,13 +6188,20 @@ class PhotoScribe(QMainWindow):
             adobe_naming=adobe_naming,
             gps_by_file=gps_by_file,
         )
+        self._write_worker.auto = auto
+        self._write_worker.photos = completed
+        self._write_worker.texts = {
+            p.filepath: self._written_text(p) for p in completed}
         self._write_worker.progress.connect(self._on_write_progress)
         self._write_worker.file_done.connect(self._on_write_file_done)
         self._write_worker.finished_writing.connect(self._on_write_finished)
+        self._write_worker.finished.connect(self._on_write_worker_stopped)
         self._write_worker.start()
+        return True
 
     def _on_write_progress(self, current, total):
-        self.progress_bar.setValue(current)
+        if self.worker is None:
+            self.progress_bar.setValue(current)
 
     def _on_write_file_done(self, filename, success, error_msg):
         if success:
@@ -6076,19 +6212,35 @@ class PhotoScribe(QMainWindow):
             self.log(f"Error writing {filename}: {error_msg}")
 
     def _on_write_finished(self, success_count, error_count):
-        self.progress_bar.setVisible(False)
-        self.write_btn.setEnabled(True)
-        # Includes what was written, which "Add to existing" needs next time
-        self._save_progress()
+        worker = getattr(self, "_write_worker", None)
+        # Includes what was written, which "Add to existing" needs next time.
+        # The photos may have been cleared from the list since.
+        self._save_progress(getattr(worker, "photos", None))
+        if getattr(worker, "auto", False):
+            for path in worker.written:
+                self._auto_written[path] = worker.texts[path]
+            self._auto_without_edits.update(worker.without_edits)
+            return  # one summary, when everything is written
+        if self.worker is None:
+            self.progress_bar.setVisible(False)
+            self._enable_write_btn()
+        self._show_write_summary(success_count, error_count,
+                                 len(getattr(worker, "without_edits", ())))
+
+    def _on_write_worker_stopped(self):
+        """The thread has ended, so it can be let go and the next one started."""
+        self._write_worker.wait()
+        self._write_worker = None
+        if self.worker is None:
+            self.progress_bar.setVisible(False)
+        self._continue_auto_write()
+
+    def _show_write_summary(self, success_count, error_count, without_edits):
         self.status_label.setText(f"Written: {success_count} OK, {error_count} errors")
-        # Defer cleanup — the thread is still winding down when this signal fires
-        QTimer.singleShot(500, lambda: setattr(self, '_write_worker', None))
         warning = ""
-        count = getattr(
-            getattr(self, "_write_worker", None), "without_edits", 0)
-        if count:
+        if without_edits:
             warning = (
-                f"{count} RAW file(s) have no Lightroom edits in their XMP "
+                f"{without_edits} RAW file(s) have no Lightroom edits in their XMP "
                 "sidecar. If you edited them in Lightroom, don't use Read "
                 "Metadata from File yet: it can reset those edits. First "
                 "choose Metadata → Save Metadata to File in Lightroom, then "

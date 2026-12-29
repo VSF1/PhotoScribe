@@ -2,6 +2,17 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.11] — 2026-12-29
+
+### Added
+- **Parallel photos** (Settings, beside *Timeout*): how many photos are sent to the AI model at the same time, from 1 to 8. The default is 1, as before. More can be faster with the OpenAI API or a server with memory to spare. The server must allow it too, for example with `OLLAMA_NUM_PARALLEL` in Ollama.
+
+### Changed
+- **With *Write to files automatically after generating* on, each photo is written as soon as it is generated,** while the next ones are being processed. Before, nothing was written until the whole run had finished. A photo you edit in Results after it was written, or that couldn't be written, is written once more at the end of the run. One summary is shown at the end. With the option off, nothing changes.
+
+### Fixed
+- Photos that were next in line when a run was stopped no longer stay marked as processing.
+
 ## [1.8.5.10] — 2026-12-29
 
 ### Fixed

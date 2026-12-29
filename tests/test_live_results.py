@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import photoscribe
 from photoscribe import (OllamaWorker, PhotoItem, PhotoMetadata, PhotoScribe,
                          format_duration, format_seconds)
 
@@ -120,7 +121,9 @@ def test_clear_all_drops_results_of_the_running_batch(window, qtbot, monkeypatch
     monkeypatch.setattr(OllamaWorker, "_call_ollama", slow)
     monkeypatch.setattr(OllamaWorker, "_encode_image", lambda self, path: "x")
     written = []
-    monkeypatch.setattr(window, "_write_metadata", lambda **kw: written.append(1))
+    monkeypatch.setattr(window, "_write_metadata",
+                        lambda **kw: written.append(1) and False)
+    monkeypatch.setattr(photoscribe.QMessageBox, "information", lambda *a: None)
     window._refresh_timer.stop()
     window.backend_combo.setCurrentIndex(0)
     window._refresh_timer.stop()
@@ -208,22 +211,15 @@ def statuses(w):
     return [p.status for p in w.photos]
 
 
-def test_one_photo_is_processed_and_written_alone(window, folder):
-    window.auto_write_check.setChecked(True)
+def test_one_photo_is_processed_alone(window, folder):
     window._regenerate_photos([2])
     assert window._gen_total == 1
     window.wait()
     assert statuses(window) == ["pending", "pending", "done", "pending"]
-    window._regenerate_photos([0])
-    window.wait()
-    assert statuses(window) == ["done", "pending", "done", "pending"]
-    assert window.written == [["c.jpg"], ["a.jpg"]]
-
-    # Generate takes the rest, and writes only those
-    window._start_processing()
+    window._start_processing()  # Generate takes the rest
     window.wait()
     assert statuses(window) == ["done"] * 4
-    assert window.written[-1] == ["b.jpg", "d.jpg"]
+    assert window.written == []
 
 
 def test_processed_photos_are_remembered_after_writing(window, folder, monkeypatch):

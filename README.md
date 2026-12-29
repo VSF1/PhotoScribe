@@ -118,6 +118,10 @@ You can also **Export CSV** to review or bulk-edit a whole batch in a spreadshee
 
 **To process a single photo,** right-click it in the list and choose *Generate for this photo*, or *Regenerate this photo* if it's already done. Only that photo is processed, and with auto-write on, only that photo is written. *Generate Metadata* works through every photo that isn't done yet.
 
+**To write as you go,** tick *Write to files automatically after generating*. Each photo is written as soon as it's generated, while the next ones are processed. If you edit a photo in Results after it was written, it's written again at the end of the run. With *Append keywords* on, a keyword you remove that way stays in the file, because appending never removes any. With the option off, nothing is written until you press *Write Metadata to Files*.
+
+**To process several photos at once,** raise *Parallel photos* in Settings. Leave it at 1 if the model runs on your own computer, unless there is memory to spare. More helps most with the OpenAI API or a powerful server. The server must allow it as well: for Ollama, set `OLLAMA_NUM_PARALLEL` to the same number. If photos start to time out, lower the number or raise *Timeout*.
+
 **PhotoScribe remembers what it has processed,** even after you write the metadata, clear the list or close the app. Add the folder again and those photos come back as done, with their results, so only new ones are processed. The record is a hidden file called `.photoscribe_progress.json` in each photo folder. Delete it to start that folder from scratch.
 
 ![Reviewing results with the photo preview](screenshot-results.png)
