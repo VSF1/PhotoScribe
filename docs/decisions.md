@@ -2,24 +2,24 @@
 
 The main design choices, with their reasons and costs. The reasons come from the changelog, code comments and commit history. Where the history gives no reason, the entry says so. To add a decision, use the next number and keep the same headings. If one is replaced, mark it as superseded and link to the new one.
 
-| # | Decision | Origin |
-|---|---|---|
-| [1](#1-run-the-ai-locally-by-default) | Run the AI locally by default | Upstream |
-| [2](#2-use-exiftool-for-all-metadata) | Use ExifTool for all metadata | Upstream |
-| [3](#3-keep-the-app-in-one-main-file) | Keep the app in one main file | Upstream |
-| [4](#4-resolve-date-and-place-for-each-photo) | Resolve date and place for each photo | Upstream |
+| #                                                                 | Decision                                                    | Origin   |
+|-------------------------------------------------------------------|-------------------------------------------------------------|----------|
+| [1](#1-run-the-ai-locally-by-default)                             | Run the AI locally by default                               | Upstream |
+| [2](#2-use-exiftool-for-all-metadata)                             | Use ExifTool for all metadata                               | Upstream |
+| [3](#3-keep-the-app-in-one-main-file)                             | Keep the app in one main file                               | Upstream |
+| [4](#4-resolve-date-and-place-for-each-photo)                     | Resolve date and place for each photo                       | Upstream |
 | [5](#5-constrain-the-models-output-and-still-parse-it-tolerantly) | Constrain the model's output, and still parse it tolerantly | Upstream |
-| [6](#6-trust-existing-keywords-only-when-there-are-few) | Trust existing keywords only when there are few | Upstream |
-| [7](#7-never-write-social-posts-into-photos) | Never write social posts into photos | Upstream |
-| [8](#8-recommend-models-with-memory-to-spare) | Recommend models with memory to spare | Upstream |
-| [9](#9-keep-prompt-fragments-in-text-files) | Keep prompt fragments in text files | Fork |
-| [10](#10-support-the-openai-api) | Support the OpenAI API | Fork |
-| [11](#11-keep-themes-in-stylesheet-files) | Keep themes in stylesheet files | Fork |
-| [12](#12-leave-fields-alone-if-they-werent-generated) | Leave fields alone if they weren't generated | Fork |
-| [13](#13-add-a-fourth-number-to-the-upstream-version) | Add a fourth number to the upstream version | Fork |
-| [14](#14-translate-keywords-in-code-from-lightrooms-export) | Translate keywords in code, from Lightroom's export | Fork |
-| [15](#15-keep-the-api-key-in-the-system-keyring) | Keep the API key in the system keyring | Fork |
-| [16](#16-keep-the-record-of-processed-photos) | Keep the record of processed photos | Fork |
+| [6](#6-trust-existing-keywords-only-when-there-are-few)           | Trust existing keywords only when there are few             | Upstream |
+| [7](#7-never-write-social-posts-into-photos)                      | Never write social posts into photos                        | Upstream |
+| [8](#8-recommend-models-with-memory-to-spare)                     | Recommend models with memory to spare                       | Upstream |
+| [9](#9-keep-prompt-fragments-in-text-files)                       | Keep prompt fragments in text files                         | Fork     |
+| [10](#10-support-the-openai-api)                                  | Support the OpenAI API                                      | Fork     |
+| [11](#11-keep-themes-in-stylesheet-files)                         | Keep themes in stylesheet files                             | Fork     |
+| [12](#12-leave-fields-alone-if-they-werent-generated)             | Leave fields alone if they weren't generated                | Fork     |
+| [13](#13-add-a-fourth-number-to-the-upstream-version)             | Add a fourth number to the upstream version                 | Fork     |
+| [14](#14-translate-keywords-in-code-from-lightrooms-export)       | Translate keywords in code, from Lightroom's export         | Fork     |
+| [15](#15-keep-the-api-key-in-the-system-keyring)                  | Keep the API key in the system keyring                      | Fork     |
+| [16](#16-keep-the-record-of-processed-photos)                     | Keep the record of processed photos                         | Fork     |
 
 ## 1. Run the AI locally by default
 

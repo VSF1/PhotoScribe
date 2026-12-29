@@ -31,24 +31,24 @@ On GitHub, the **Run Tests** workflow covers Linux, macOS and Windows, but only 
 
 ## Common changes
 
-| To change | Do this |
-|---|---|
-| A generation option | Add the widget in `_init_ui`, load and save it, add it to `_worker_settings()` and to `OllamaWorker.__init__` |
-| Shared prompt text | Edit the file in `prompt_skills/`, after checking it is [in use](architecture.md#what-goes-into-the-prompt) |
-| How metadata is written | Change `_embedded_args()` for photos and `_write_sidecar()` for sidecars, and test both |
-| Keyword matching | Change `keyword_tree.py` and test it with `tests/test_keyword_tree.py` |
-| Colours | Edit both `.qss` files. In code, use `set_tone()` for text instead of a colour. A test checks that labels are readable in both themes |
-| A file the app loads | Add it to `datas` in all three `.spec` files |
+| To change               | Do this                                                                                                                               |
+|-------------------------|---------------------------------------------------------------------------------------------------------------------------------------|
+| A generation option     | Add the widget in `_init_ui`, load and save it, add it to `_worker_settings()` and to `OllamaWorker.__init__`                         |
+| Shared prompt text      | Edit the file in `prompt_skills/`, after checking it is [in use](architecture.md#what-goes-into-the-prompt)                           |
+| How metadata is written | Change `_embedded_args()` for photos and `_write_sidecar()` for sidecars, and test both                                               |
+| Keyword matching        | Change `keyword_tree.py` and test it with `tests/test_keyword_tree.py`                                                                |
+| Colours                 | Edit both `.qss` files. In code, use `set_tone()` for text instead of a colour. A test checks that labels are readable in both themes |
+| A file the app loads    | Add it to `datas` in all three `.spec` files                                                                                          |
 
 Use `ComboBox` rather than `QComboBox` for menus so the arrow is drawn. A test checks this.
 
 ## Build
 
-| Platform | Command | Result |
-|---|---|---|
-| Linux | `./build_linux.sh [deb\|rpm\|tar]` | A package in `dist/`. `deb` and `rpm` need `fpm` |
-| macOS | `./build_app.sh` | `dist/PhotoScribe.dmg`. Signing needs Apple credentials |
-| Windows | See the [README](../README.md#for-developers) | `PhotoScribe-Setup.exe` |
+| Platform | Command                                       | Result                                                  |
+|----------|-----------------------------------------------|---------------------------------------------------------|
+| Linux    | `./build_linux.sh [deb\|rpm\|tar]`            | A package in `dist/`. `deb` and `rpm` need `fpm`        |
+| macOS    | `./build_app.sh`                              | `dist/PhotoScribe.dmg`. Signing needs Apple credentials |
+| Windows  | See the [README](../README.md#for-developers) | `PhotoScribe-Setup.exe`                                 |
 
 ## Release
 

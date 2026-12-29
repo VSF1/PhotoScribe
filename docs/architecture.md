@@ -26,31 +26,31 @@ flowchart LR
 
 ## Source layout
 
-| Path | Contents |
-|---|---|
-| `photoscribe.py` | Almost all of the app: helpers, workers, ExifTool access and the window |
-| `collapsible_groupbox.py` | The collapsible card used in Settings |
-| `keyword_tree.py` | Reads a Lightroom keyword list and matches words to it. Has no Qt code |
-| `secret_store.py` | Saves the API key in the system keyring |
-| `samples/` | A sample keyword list, also used by the tests |
-| `prompt_skills/*.txt` | Prompt fragments loaded at start-up |
-| `style.qss`, `style_light.qss` | Dark and light themes |
-| `tests/` | Metadata, GPS and UI tests |
-| `PhotoScribe*.spec`, `build_*.sh`, `installer.iss` | Packaging |
+| Path                                               | Contents                                                                |
+|----------------------------------------------------|-------------------------------------------------------------------------|
+| `photoscribe.py`                                   | Almost all of the app: helpers, workers, ExifTool access and the window |
+| `collapsible_groupbox.py`                          | The collapsible card used in Settings                                   |
+| `keyword_tree.py`                                  | Reads a Lightroom keyword list and matches words to it. Has no Qt code  |
+| `secret_store.py`                                  | Saves the API key in the system keyring                                 |
+| `samples/`                                         | A sample keyword list and Lightroom sidecar, also used by the tests     |
+| `prompt_skills/*.txt`                              | Prompt fragments loaded at start-up                                     |
+| `style.qss`, `style_light.qss`                     | Dark and light themes                                                   |
+| `tests/`                                           | Metadata, GPS and UI tests                                              |
+| `PhotoScribe*.spec`, `build_*.sh`, `installer.iss` | Packaging                                                               |
 
 ## Components
 
 All of these are in `photoscribe.py`.
 
-| Component | Responsibility |
-|---|---|
-| `PhotoScribe` | The main window. Owns the photo list, settings, presets, results and all workers |
-| `PhotoItem`, `PhotoMetadata` | A loaded photo with its status, and the metadata generated for it |
-| `FileLoaderWorker` | Builds the photo list in the background |
-| `OllamaWorker` | Runs generation for every backend, despite its name |
-| `MetadataWriter` | Finds ExifTool, reads existing tags and builds write arguments |
-| `MetadataWriteWorker` | Writes a batch and reports on each file |
-| Folder, GPS and GPX functions | Parse folder names, look up places and match capture times to a track |
+| Component                     | Responsibility                                                                   |
+|-------------------------------|----------------------------------------------------------------------------------|
+| `PhotoScribe`                 | The main window. Owns the photo list, settings, presets, results and all workers |
+| `PhotoItem`, `PhotoMetadata`  | A loaded photo with its status, and the metadata generated for it                |
+| `FileLoaderWorker`            | Builds the photo list in the background                                          |
+| `OllamaWorker`                | Runs generation for every backend, despite its name                              |
+| `MetadataWriter`              | Finds ExifTool, reads existing tags and builds write arguments                   |
+| `MetadataWriteWorker`         | Writes a batch and reports on each file                                          |
+| Folder, GPS and GPX functions | Parse folder names, look up places and match capture times to a track            |
 
 ## Threads
 
@@ -86,19 +86,19 @@ In order, each part only when it applies:
 
 Fragments used from `prompt_skills/`:
 
-| File | Placeholder |
-|---|---|
-| `context.txt` | `{context}` |
-| `location_ground_truth.txt` | none |
-| `location.txt` | `{location}` |
-| `people_named.txt` | `{persons}` |
-| `people_generic.txt` | none |
-| `existing_keywords.txt` (8 or fewer) | `{existing_keywords}` |
-| `existing_keywords_many.txt` (more than 8) | `{existing_keywords}` |
-| `face_tags.txt` | `{names}` |
-| `keyword_vocabulary.txt` | `{vocabulary}` |
-| `anti_confabulation.txt` | none |
-| `output_format.txt` | `{format}`, filled with the fields requested |
+| File                                       | Placeholder                                  |
+|--------------------------------------------|----------------------------------------------|
+| `context.txt`                              | `{context}`                                  |
+| `location_ground_truth.txt`                | none                                         |
+| `location.txt`                             | `{location}`                                 |
+| `people_named.txt`                         | `{persons}`                                  |
+| `people_generic.txt`                       | none                                         |
+| `existing_keywords.txt` (8 or fewer)       | `{existing_keywords}`                        |
+| `existing_keywords_many.txt` (more than 8) | `{existing_keywords}`                        |
+| `face_tags.txt`                            | `{names}`                                    |
+| `keyword_vocabulary.txt`                   | `{vocabulary}`                               |
+| `anti_confabulation.txt`                   | none                                         |
+| `output_format.txt`                        | `{format}`, filled with the fields requested |
 
 Changes take effect the next time the app starts. The texts for the photo's date, output styles and social posts are still in `photoscribe.py`.
 
@@ -106,18 +106,26 @@ Changes take effect the next time the app starts. The texts for the photo's date
 
 Photos with embedded metadata share one ExifTool process in `-stay_open` mode. RAW sidecars are written one at a time. All embedded writes get their arguments from `MetadataWriter._embedded_args()`.
 
-| Field | In the photo | In a sidecar |
-|---|---|---|
-| Title | `IPTC:ObjectName`, `XMP:Title` | `XMP-dc:Title` |
-| Caption | `IPTC:Caption-Abstract`, `XMP:Description`, `EXIF:ImageDescription` | `XMP-dc:Description` |
-| Keywords | `IPTC:Keywords`, `XMP:Subject`, `XMP-lr:HierarchicalSubject` | `XMP-dc:Subject`, `XMP-lr:HierarchicalSubject` |
-| Keyword hierarchy | `XMP-lr:HierarchicalSubject` holds the full path | The same |
-| Position | `GPSLatitude`, `GPSLongitude` and their references | `XMP-exif:GPSLatitude`, `XMP-exif:GPSLongitude` |
+Always start ExifTool through `_run()`, or `_popen()` for `-stay_open`. `_run()` sends its arguments on stdin as UTF-8 and reads UTF-8 back. On Windows, accents in command-line arguments arrive damaged, and Python would decode the output in the system's code page.
+
+| Field             | In the photo                                                        | In a sidecar                                    |
+|-------------------|---------------------------------------------------------------------|-------------------------------------------------|
+| Title             | `IPTC:ObjectName`, `XMP:Title`                                      | `XMP-dc:Title`                                  |
+| Caption           | `IPTC:Caption-Abstract`, `XMP:Description`, `EXIF:ImageDescription` | `XMP-dc:Description`                            |
+| Keywords          | `IPTC:Keywords`, `XMP:Subject`, `XMP-lr:HierarchicalSubject`        | `XMP-dc:Subject`, `XMP-lr:HierarchicalSubject`  |
+| Keyword hierarchy | `XMP-lr:HierarchicalSubject` holds the full path                    | The same                                        |
+| Position          | `GPSLatitude`, `GPSLongitude` and their references                  | `XMP-exif:GPSLatitude`, `XMP-exif:GPSLongitude` |
 
 `PhotoMetadata` also carries state that protects existing data:
 
 - `title_base`, `title_written` and the caption equivalents record the original and last-written text, so "Add to existing" doesn't add to its own output.
 - `skipped_fields` lists fields that weren't generated. While they are empty, a write leaves them alone.
+
+### Lightroom edits
+
+Lightroom stores its edits (`crs:`), history and ratings in the same XMP. Only the fields in the table are written, and ExifTool keeps the rest, including settings it doesn't know. `tests/test_lightroom_edits.py` checks this against `samples/lightroom_sidecar_sample.xmp`.
+
+PhotoScribe can't see edits that are only in Lightroom's catalogue. `sidecar_lacks_edits()` finds written sidecars without any, and the window warns about them. It can't tell when a sidecar's edits are older than the catalogue's.
 
 ### Lightroom keyword list
 
@@ -134,13 +142,13 @@ Before each run, the window reloads the file if it has changed. In strict mode, 
 
 ## Stored data
 
-| Data | Where |
-|---|---|
-| API key | The system keyring, through `secret_store.py`. Settings only record that there is one |
-| Settings, presets, vocabulary | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store |
-| Lightroom keyword list | The exported file, where the user saved it. Settings hold only its path |
-| Processed photos and their results | `.photoscribe_progress.json` in each photo's folder. See below |
-| Final metadata | The photo or its `.xmp` sidecar |
+| Data                               | Where                                                                                 |
+|------------------------------------|---------------------------------------------------------------------------------------|
+| API key                            | The system keyring, through `secret_store.py`. Settings only record that there is one |
+| Settings, presets, vocabulary      | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store    |
+| Lightroom keyword list             | The exported file, where the user saved it. Settings hold only its path               |
+| Processed photos and their results | `.photoscribe_progress.json` in each photo's folder. See below                        |
+| Final metadata                     | The photo or its `.xmp` sidecar                                                       |
 
 ### Progress files
 
@@ -154,8 +162,8 @@ Before each run, the window reloads the file if it has changed. In strict mode, 
 
 ## Network use
 
-| Destination | Sent | When |
-|---|---|---|
-| The configured AI backend | The reduced photo and the prompt | Every generation |
+| Destination                            | Sent                                                              | When                                      |
+|----------------------------------------|-------------------------------------------------------------------|-------------------------------------------|
+| The configured AI backend              | The reduced photo and the prompt                                  | Every generation                          |
 | `localhost:1234` and `localhost:11434` | A request for the model list, including the API key if one is set | When the configured server doesn't answer |
-| `nominatim.openstreetmap.org` | Coordinates or a place name | Only after the user agrees |
+| `nominatim.openstreetmap.org`          | Coordinates or a place name                                       | Only after the user agrees                |

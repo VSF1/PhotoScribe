@@ -2,6 +2,26 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.10] — 2026-12-29
+
+### Fixed
+- **Accents are no longer damaged on Windows.**
+  - Titles, captions and keywords in RAW sidecars were written with `?` in place of accented letters, so `Paço` became `Pa?o`.
+  - Appending keywords to a photo garbled the accented ones it already had (`PaÃ§o`), as did adding to an existing title or caption.
+  - Existing titles, captions and keywords, people and places with accents were read wrongly, also for the prompt.
+  - Files and folders with accented names could be misread or skipped.
+
+  Files written before this keep the damaged text. Write them again from PhotoScribe, with *Append keywords* off, or correct them in your catalogue.
+
+## [1.8.5.9] — 2026-12-29
+
+### Added
+- **A warning when a RAW file's sidecar holds no Lightroom edits.** Lightroom keeps edits only in its catalogue unless told otherwise, and *Read Metadata from File* can then reset them. After writing, PhotoScribe says how many files this applies to and what to do.
+- Tests that Lightroom's edits, masks, crop, history and ratings survive every kind of write, including settings that ExifTool doesn't know.
+
+### Fixed
+- **XMP sidecars are now backed up** when *Create backup files* is on, as `photo.xmp_original`. They were changed without a backup.
+
 ## [1.8.5.8] — 2026-12-29
 
 ### Changed
