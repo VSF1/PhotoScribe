@@ -32,7 +32,7 @@ flowchart LR
 | `collapsible_groupbox.py` | The collapsible card used in Settings |
 | `keyword_tree.py` | Reads a Lightroom keyword list and matches words to it. Has no Qt code |
 | `secret_store.py` | Saves the API key in the system keyring |
-| `samples/` | A sample keyword list, also used by the tests |
+| `samples/` | A sample keyword list and Lightroom sidecar, also used by the tests |
 | `prompt_skills/*.txt` | Prompt fragments loaded at start-up |
 | `style.qss`, `style_light.qss` | Dark and light themes |
 | `tests/` | Metadata, GPS and UI tests |
@@ -118,6 +118,12 @@ Photos with embedded metadata share one ExifTool process in `-stay_open` mode. R
 
 - `title_base`, `title_written` and the caption equivalents record the original and last-written text, so "Add to existing" doesn't add to its own output.
 - `skipped_fields` lists fields that weren't generated. While they are empty, a write leaves them alone.
+
+### Lightroom edits
+
+Lightroom stores its edits (`crs:`), history and ratings in the same XMP. Only the fields in the table are written, and ExifTool keeps the rest, including settings it doesn't know. `tests/test_lightroom_edits.py` checks this against `samples/lightroom_sidecar_sample.xmp`.
+
+PhotoScribe can't see edits that are only in Lightroom's catalogue. `sidecar_lacks_edits()` finds written sidecars without any, and the window warns about them. It can't tell when a sidecar's edits are older than the catalogue's.
 
 ### Lightroom keyword list
 

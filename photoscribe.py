@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.8"
+APP_VERSION = "1.8.5.9"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -2370,7 +2370,7 @@ class MetadataWriter:
             return MetadataWriter._write_sidecar(
                 p, metadata, adobe_naming=adobe_naming,
                 title_mode=title_mode, caption_mode=caption_mode,
-                append_keywords=append_keywords)
+                append_keywords=append_keywords, backup=backup)
 
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
         args = [exiftool] + MetadataWriter._embedded_args(
@@ -2384,8 +2384,13 @@ class MetadataWriter:
     @staticmethod
     def _write_sidecar(raw_path: Path, metadata: PhotoMetadata, adobe_naming=False,
                        gps_coords=None, title_mode="replace",
-                       caption_mode="replace", append_keywords=False):
+                       caption_mode="replace", append_keywords=False,
+                       backup=False):
         """Write metadata to an XMP sidecar alongside the RAW file.
+
+        Lightroom keeps its edits in the same file, so only our own fields
+        may change. With backup, ExifTool keeps the file as it was before
+        our first write as "name.xmp_original".
 
         Honours the title/caption modes and append_keywords the same way the
         embedded path does, reading what's already in the sidecar (then the
@@ -2399,6 +2404,7 @@ class MetadataWriter:
         # step with the write below, a title or keywords already inside the RAW
         # win over the ones we're setting. If the RAW has nothing to copy, no
         # file appears and the write creates it.
+        keep = [] if backup and xmp_path.exists() else ["-overwrite_original"]
         if not xmp_path.exists():
             _run([exiftool, "-o", str(xmp_path), str(raw_path)],
                  capture_output=True, text=True, timeout=30)
@@ -2414,7 +2420,7 @@ class MetadataWriter:
             title, caption = MetadataWriter.read_existing_text(
                 raw_path, True, adobe_naming, strict=True)
 
-        args = [exiftool, "-overwrite_original"]
+        args = [exiftool, *keep]
 
         # Kept text is written back too: it may only be in the RAW so far, and
         # a catalogue reading the sidecar wouldn't see it.
@@ -2433,7 +2439,7 @@ class MetadataWriter:
             # on an existing sidecar (matches the embedded path's two-pass).
             if xmp_path.exists():
                 _run(
-                    [exiftool, "-overwrite_original", "-XMP-dc:Subject=",
+                    [exiftool, *keep, "-XMP-dc:Subject=",
                      "-XMP-lr:HierarchicalSubject=", str(xmp_path)],
                     capture_output=True, text=True, timeout=15
                 )
@@ -2461,6 +2467,17 @@ class MetadataWriter:
         if result.returncode != 0:
             raise RuntimeError(f"exiftool sidecar error: {result.stderr}")
         return True
+
+    @staticmethod
+    def sidecar_lacks_edits(raw_path, adobe_naming=False):
+        """True if a RAW's sidecar has no Lightroom or Camera Raw settings.
+        Reading such a file in Lightroom can reset edits that are only in
+        its catalogue."""
+        try:
+            xmp = MetadataWriter._sidecar_path(raw_path, adobe_naming).read_bytes()
+        except OSError:
+            return False
+        return b"http://ns.adobe.com/camera-raw-settings/" not in xmp
 
     @staticmethod
     def write_metadata_batch(items, backup=True, append_keywords=False,
@@ -2528,7 +2545,7 @@ class MetadataWriter:
                 MetadataWriter._write_sidecar(
                     Path(filepath), metadata, adobe_naming=adobe_naming,
                     title_mode=title_mode, caption_mode=caption_mode,
-                    append_keywords=append_keywords)
+                    append_keywords=append_keywords, backup=backup)
                 success += 1
             except Exception as e:
                 errors.append(f"{os.path.basename(filepath)}: {e}")
@@ -2564,6 +2581,7 @@ class MetadataWriteWorker(QThread):
         self.adobe_naming = adobe_naming
         # {filepath: (lat, lon)} — only written to files with no GPS yet
         self.gps_by_file = gps_by_file or {}
+        self.without_edits = 0  # sidecars written that hold no Lightroom edits
         self._cancelled = False
         self._proc = None
 
@@ -2740,8 +2758,11 @@ class MetadataWriteWorker(QThread):
                     caption_mode=self.caption_mode,
                     append_keywords=self.append_keywords,
                     gps_coords=self.gps_by_file.get(filepath),
+                    backup=self.backup,
                 )
                 success_count += 1
+                self.without_edits += MetadataWriter.sidecar_lacks_edits(
+                    filepath, self.adobe_naming)
                 self.file_done.emit(os.path.basename(filepath), True, "")
             except Exception as e:
                 error_count += 1
@@ -6037,10 +6058,21 @@ class PhotoScribe(QMainWindow):
         self.status_label.setText(f"Written: {success_count} OK, {error_count} errors")
         # Defer cleanup — the thread is still winding down when this signal fires
         QTimer.singleShot(500, lambda: setattr(self, '_write_worker', None))
+        warning = ""
+        count = getattr(
+            getattr(self, "_write_worker", None), "without_edits", 0)
+        if count:
+            warning = (
+                f"{count} RAW file(s) have no Lightroom edits in their XMP "
+                "sidecar. If you edited them in Lightroom, don't use Read "
+                "Metadata from File yet: it can reset those edits. First "
+                "choose Metadata → Save Metadata to File in Lightroom, then "
+                "write again here.")
+            self.log(warning)
         QMessageBox.information(
             self, "Complete",
             f"Metadata written to {success_count} file(s).\n"
-            f"Errors: {error_count}"
+            f"Errors: {error_count}" + (f"\n\n{warning}" if warning else "")
         )
 
     # ── Export ──

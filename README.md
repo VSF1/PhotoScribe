@@ -137,6 +137,14 @@ PhotoScribe writes to both IPTC and embedded XMP, which means it works with ever
 - **Adobe / Lightroom / PhotoLab** — `photo.xmp` (extension replaced). Use for Lightroom Classic, Bridge, and **DxO PhotoLab**.
 - **Darktable / DigiKam** — `photo.cr2.xmp` (extension kept). Use for darktable, digiKam, and similar DAM tools.
 
+**Lightroom Classic: keep your edits safe.** PhotoScribe only changes the title, caption, keywords and GPS, and leaves your edits, masks, ratings and history in the file untouched. But Lightroom keeps edits in its catalogue only, unless you turn on *Catalog Settings → Metadata → Automatically write changes into XMP*. So for photos you have edited:
+
+1. In Lightroom, select them and choose **Metadata → Save Metadata to File**
+2. Generate and write in PhotoScribe
+3. Back in Lightroom, choose **Metadata → Read Metadata from File**
+
+Without step 1, step 3 can reset your edits, because the file doesn't have them.
+
 > **DxO PhotoLab users:** turn on *Preferences → "Synchronize metadata with XMP sidecars"* so PhotoLab reads the sidecar. Then, to pull in metadata PhotoScribe has written, select the photo(s) and choose **File → Metadata → Read Metadata From Image** — the title, description, and keywords will appear. PhotoLab scatters the standard IPTC fields across several panel sections rather than grouping them, so they're not all in one place: **Description** sits under *IPTC - Content*, **Title** under *IPTC - Status*, and keywords in the *Keywords* panel. It's all there — just spread around.
 
 ---
@@ -206,7 +214,7 @@ Try it on a few copies first and check the result in Lightroom. There is a sampl
 
 ### Options
 
-- **Create backup files** — makes a `.original` copy of each file before writing. On by default. Turn it off once you trust the workflow
+- **Create backup files** — keeps a copy of each photo or sidecar as it was before the first write, such as `photo.jpg_original`. On by default. Turn it off once you trust the workflow
 - **Append keywords** — adds new keywords to any existing ones rather than replacing them
 - **Existing title / Existing caption** — what to do when a photo already has one, set separately: *Replace* it, *Keep existing* (useful for re-running to add keywords to already-captioned files, or if you keep an ID in the title), or *Add to existing*, which puts the new text after the old. Text that cameras write by themselves, such as "OLYMPUS DIGITAL CAMERA", doesn't count as a caption
 - **Skip photos that already have a title, caption and keywords** — leaves complete photos out before anything is sent to the model, so you can run a whole folder again and only new or failed photos are processed. It goes by what's in each file or its .xmp sidecar, so photos captioned in other software count too
@@ -226,7 +234,7 @@ PhotoScribe saves the address once it connects. If your server doesn't answer, i
 
 - **Context matters more than model size.** Telling the AI "This is a landscape photo taken at sunrise on the South Coast of NSW, March 2026" gets you much better results than leaving the context fields empty.
 - **Review before writing.** The AI is good but not infallible — especially with people's names, specific species, or locations it might not recognise. A quick scan in the Results tab takes seconds.
-- **Backups are on by default.** Backup files have `.original` added to the filename. Once you've confirmed a few batches look good, you can safely turn backups off.
+- **Backups are on by default.** Backup files have `_original` added to the filename. Once you've confirmed a few batches look good, you can safely turn backups off.
 - **Apple Silicon is fast.** M-series Macs handle these models very efficiently. An M2 Pro with 16GB can process a photo in 5–10 seconds with the 12b model.
 - **CSV export** is handy if you want to review a large batch in a spreadsheet before committing.
 

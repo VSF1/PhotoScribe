@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.8, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.9, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -49,6 +49,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F18 | Support both sidecar names: `photo.xmp` and `photo.cr2.xmp`. Reuse an existing sidecar rather than create a second one. |
 | F19 | For an existing title or caption, let the user replace it, keep it or add to it. Let them replace or append keywords. |
 | F19a | Write the full hierarchy of a matched keyword. In strict mode, write only keywords from the list, and keep the file's own keywords if none match. |
+| F19b | Keep everything else in the photo or sidecar, such as Lightroom's edits, history and ratings. Warn if a RAW file's sidecar has no edits, because reading it in Lightroom can reset them. |
 | F20 | Leave a field in the file unchanged if it was switched off for generation and is still empty. |
 | F21 | Add GPS from typed coordinates, a place lookup or a GPX track, but never replace a photo's own GPS. |
 | F22 | Report success, warnings or failure for each file. |
