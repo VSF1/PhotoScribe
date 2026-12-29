@@ -62,7 +62,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.7"
+APP_VERSION = "1.8.5.8"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -870,6 +870,9 @@ def format_seconds(seconds):
     return f"{text} ({format_duration(seconds)})" if seconds >= 60 else text
 
 
+LOCAL_SERVERS = ("http://localhost:1234", "http://localhost:11434")
+
+
 def find_models(url, api_key=""):
     """Ask the server at url for its models, then the usual local addresses
     if it has none. Slow when nothing answers, so not for the UI thread.
@@ -903,8 +906,7 @@ def find_models(url, api_key=""):
             pass
         return [], ""
 
-    fallbacks = ["http://localhost:1234", "http://localhost:11434"]
-    for candidate in [url] + [f for f in fallbacks if f != url]:
+    for candidate in [url] + [f for f in LOCAL_SERVERS if f != url]:
         names, label = _probe(candidate)
         if names:
             return names, label, candidate
@@ -1686,6 +1688,9 @@ class OllamaWorker(QThread):
         # photos that are already done — that's the point of it.
         pending = [(i, photo) for i, photo in enumerate(self.photos)
                    if self.posts_only or photo.status != "done"]
+        if self.force_paths:  # only the photos asked for
+            pending = [(i, p) for i, p in pending
+                       if p.filepath in self.force_paths]
         if pending and self.skip_complete:
             self.log_message.emit(
                 "Checking for photos that already have a title, caption "
@@ -3162,6 +3167,9 @@ class PhotoScribe(QMainWindow):
             "Ollama: http://localhost:11434"
         )
         self.ollama_url.textChanged.connect(self._on_url_changed)
+        # The user's own server while a local one stands in for it
+        self._own_url = ""
+        self.ollama_url.textEdited.connect(self._forget_own_url)
         model_layout.addWidget(self.ollama_url, 2, 1, 1, 3)
 
         self.api_key_label = QLabel("API Key:")
@@ -4045,6 +4053,7 @@ class PhotoScribe(QMainWindow):
         self._discard_results = False  # the running batch was cleared
         self._results_rows = []      # the photo on each row of the list
         self._results_photo = None   # the photo the user is looking at
+        self._run_photos = []
         self._detail_metadata = None  # what the detail panel was filled from
         self._updating_detail = False
 
@@ -4148,6 +4157,7 @@ class PhotoScribe(QMainWindow):
 
     def _on_backend_changed(self, index):
         """Reconfigure UI when backend is switched."""
+        self._forget_own_url()
         self._model_check += 1  # ignore a check still running for the old one
         self._refresh_timer.stop()
         self.refresh_btn.setEnabled(True)
@@ -4186,6 +4196,13 @@ class PhotoScribe(QMainWindow):
         backend_map = {0: "ollama", 1: "openai", 2: "openai_api"}
         self.backend = backend_map.get(index, "ollama")
         self.settings.setValue("backend", self.backend)
+
+    def _forget_own_url(self, *_):
+        """The user chose another address, so there is none to go back to."""
+        self._own_url = ""
+
+    def _save_url(self):
+        self.settings.setValue("ollama_url", self._own_url or self.ollama_url.text())
 
     def _on_url_changed(self, text: str):
         """Disable model recommender if URL is not local."""
@@ -4340,6 +4357,7 @@ class PhotoScribe(QMainWindow):
         except secret_store.SecretStoreError as e:
             self.log(f"Could not save the API key in the system keyring: {e}. "
                      "It will be used until PhotoScribe closes.")
+            self.status_label.setText("API key not saved: see the Log tab")
             return False
         self._saved_api_key = key
         self.settings.setValue("api_key_in_keyring", "true" if key else "false")
@@ -4351,7 +4369,7 @@ class PhotoScribe(QMainWindow):
         # Persist settings
         
         # LLM settings
-        self.settings.setValue("ollama_url", self.ollama_url.text())
+        self._save_url()
         self._save_api_key()
         self.settings.setValue("timeout", self.timeout_spinbox.value())
         self.settings.setValue("prompt", self.prompt_edit.toPlainText())
@@ -4749,9 +4767,17 @@ class PhotoScribe(QMainWindow):
         model_names, backend_label, connected_url = found
         if connected_url != url:
             self.ollama_url.setText(connected_url)
+            if url and url not in LOCAL_SERVERS:
+                # Often just switched off: try it again at the next start
+                self._own_url = url
+                self.log(f"No models found at {url}, so {connected_url} is used "
+                         "for now. Your address is kept for the next start.")
 
         if model_names:
+            # Saved now, as the app may not get to close normally
+            self._save_url()
             self._match_backend_menu(backend_label)
+            self.settings.sync()
             # Sort: prefer gemma models first, then alphabetical
             model_names = sorted(
                 model_names,
@@ -4865,15 +4891,10 @@ class PhotoScribe(QMainWindow):
     _DISCARD_STATUS = "Stopping the previous batch…"
 
     def _clear_all(self):
-        # Delete this folder's resume file first — it's keyed off the first
-        # photo's directory, so we have to do it before dropping the list.
-        progress_file = self._get_progress_filepath()
-        if progress_file and os.path.isfile(progress_file):
-            try:
-                os.remove(progress_file)
-                self.log("Cleared saved progress for this folder")
-            except Exception:
-                pass
+        """Empty the list. What was already processed stays on record, so
+        the photos come back as done when they are added again."""
+        if any(p.status == "done" for p in self.photos):
+            self._save_progress()
         # Results arrive by position in the list, so what the running batch
         # still sends must not reach photos added after this. A new list, as
         # the worker holds the old one.
@@ -4970,8 +4991,8 @@ class PhotoScribe(QMainWindow):
         self.photo_count_label.setText(f"{total} photos loaded, {done} processed")
 
     def _photo_context_menu(self, pos):
-        """Right-click menu on the photo list: regenerate photos (e.g. after
-        changing settings). Resets them to pending so Generate reprocesses."""
+        """Right-click menu on the photo list: process one photo, or all of
+        them again (e.g. after changing settings)."""
         if not self.photos:
             return
         if self.worker and self.worker.isRunning():
@@ -4979,7 +5000,9 @@ class PhotoScribe(QMainWindow):
         row = self.photo_table.rowAt(pos.y())
         menu = QMenu(self)
         if 0 <= row < len(self.photos):
-            act = menu.addAction("Regenerate this photo")
+            act = menu.addAction(
+                "Regenerate this photo" if self.photos[row].status == "done"
+                else "Generate for this photo")
             act.triggered.connect(lambda: self._regenerate_photos([row]))
         act_all = menu.addAction("Regenerate all photos")
         act_all.triggered.connect(
@@ -4987,7 +5010,8 @@ class PhotoScribe(QMainWindow):
         menu.exec(self.photo_table.viewport().mapToGlobal(pos))
 
     def _regenerate_photos(self, indices):
-        """Reset the given photos to pending and (re)run generation on them."""
+        """Reset the given photos to pending and run generation on them only,
+        whatever else in the list is still waiting."""
         if self.worker and self.worker.isRunning():
             return
         count = 0
@@ -4999,7 +5023,7 @@ class PhotoScribe(QMainWindow):
         if count == 0:
             return
         self._refresh_results_table()
-        self.log(f"Regenerating {count} photo{'s' if count != 1 else ''}...")
+        self.log(f"Processing {count} photo{'s' if count != 1 else ''}...")
         self._force_paths = {self.photos[i].filepath for i in indices
                              if 0 <= i < len(self.photos)}
         try:
@@ -5380,77 +5404,100 @@ class PhotoScribe(QMainWindow):
 
     _PROGRESS_FILENAME = ".photoscribe_progress.json"
 
-    def _get_progress_filepath(self) -> Optional[str]:
-        """Get progress file path based on first photo's directory."""
-        if not self.photos:
-            return None
-        first_dir = os.path.dirname(self.photos[0].filepath)
-        return os.path.join(first_dir, self._PROGRESS_FILENAME)
+    @staticmethod
+    def _path_key(filepath):
+        """One key per file: dialogs and dropped folders mix / and \\."""
+        return os.path.normcase(os.path.normpath(filepath))
+
+    def _read_progress(self, folder):
+        """{path key: entry} from a folder's progress file, {} without one."""
+        try:
+            with open(os.path.join(folder, self._PROGRESS_FILENAME),
+                      encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("version") != 1:
+                return {}
+            return {self._path_key(e["filepath"]): e for e in data["photos"]}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
 
     # Lets "Add to existing" recognise its own text after a restart
     _TEXT_HISTORY = ("title_base", "title_written",
                      "caption_base", "caption_written")
 
-    def _save_progress(self):
-        """Save current processing state to a JSON file for resume."""
-        progress_file = self._get_progress_filepath()
-        if not progress_file:
-            return
-        progress_data = []
-        for photo in self.photos:
-            entry = {"filepath": photo.filepath, "status": photo.status}
-            if photo.metadata:
-                entry["metadata"] = {
-                    "title": photo.metadata.title,
-                    "caption": photo.metadata.caption,
-                    "keywords": photo.metadata.keywords,
-                    "posts": getattr(photo.metadata, "posts", {}) or {},
-                    **{k: getattr(photo.metadata, k)
-                       for k in self._TEXT_HISTORY},
-                    "skipped_fields": photo.metadata.skipped_fields,
-                }
-            if photo.error_msg:
-                entry["error_msg"] = photo.error_msg
-            progress_data.append(entry)
-        try:
-            with open(progress_file, "w", encoding="utf-8") as f:
-                json.dump({"version": 1, "photos": progress_data}, f, indent=2, ensure_ascii=False)
-            self.log(f"Progress saved ({len(progress_data)} photos)")
-        except Exception as e:
-            self.log(f"Warning: could not save progress: {e}")
+    def _save_progress(self, photos=None):
+        """Record what was processed in a file in each photo's folder. Kept
+        after writing, so the photos aren't processed again next time. With
+        photos, records only those, without a line in the log."""
+        by_folder = {}
+        for photo in self.photos if photos is None else photos:
+            by_folder.setdefault(os.path.dirname(photo.filepath), []).append(photo)
+        saved = 0
+        for folder, group in by_folder.items():
+            entries = self._read_progress(folder)  # keeps photos not loaded now
+            if not entries and not any(p.status == "done" for p in group):
+                continue
+            entries.update((self._path_key(p.filepath), self._progress_entry(p))
+                           for p in group)
+            path = os.path.join(folder, self._PROGRESS_FILENAME)
+            try:
+                # Replaced in one go: a crash can't leave half a file
+                with open(path + ".tmp", "w", encoding="utf-8") as f:
+                    json.dump({"version": 1, "photos": list(entries.values())},
+                              f, indent=2, ensure_ascii=False)
+                os.replace(path + ".tmp", path)
+                saved += len(group)
+            except OSError as e:
+                if photos is None:
+                    self.log(f"Warning: could not save progress: {e}")
+        if saved and photos is None:
+            self.log(f"Progress saved ({saved} photos)")
+
+    def _progress_entry(self, photo):
+        entry = {"filepath": photo.filepath, "status": photo.status}
+        if photo.metadata:
+            entry["metadata"] = {
+                "title": photo.metadata.title,
+                "caption": photo.metadata.caption,
+                "keywords": photo.metadata.keywords,
+                "posts": getattr(photo.metadata, "posts", {}) or {},
+                **{k: getattr(photo.metadata, k)
+                   for k in self._TEXT_HISTORY},
+                "skipped_fields": photo.metadata.skipped_fields,
+            }
+        if photo.error_msg:
+            entry["error_msg"] = photo.error_msg
+        return entry
 
     def _load_progress(self, filepaths: list) -> int:
         """Restore progress for loaded files. Returns count of restored photos."""
-        if not filepaths:
-            return 0
-        first_dir = os.path.dirname(filepaths[0])
-        progress_file = os.path.join(first_dir, self._PROGRESS_FILENAME)
-        if not os.path.isfile(progress_file):
-            return 0
-        try:
-            with open(progress_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            return 0
-        if not isinstance(data, dict) or data.get("version") != 1:
-            return 0
-        saved = {entry["filepath"]: entry for entry in data.get("photos", [])}
+        saved = {}
+        for folder in dict.fromkeys(os.path.dirname(p) for p in filepaths):
+            # Up to 1.8.5.7 one file held the subfolders' photos too, so a
+            # folder's own file must win over another's
+            own = self._read_progress(folder)
+            here = self._path_key(folder)
+            for key, entry in own.items():
+                if os.path.dirname(key) == here or key not in saved:
+                    saved[key] = entry
+        added = {self._path_key(p) for p in filepaths}
         restored = 0
         for photo in self.photos:
-            if photo.filepath in saved:
-                entry = saved[photo.filepath]
-                if entry.get("status") == "done" and "metadata" in entry:
-                    meta = entry["metadata"]
-                    photo.metadata = PhotoMetadata(
-                        title=meta.get("title", ""),
-                        caption=meta.get("caption", ""),
-                        keywords=meta.get("keywords", []),
-                        posts=dict(meta.get("posts") or {}),
-                        skipped_fields=list(meta.get("skipped_fields") or []),
-                        **{k: meta.get(k) or "" for k in self._TEXT_HISTORY},
-                    )
-                    photo.status = "done"
-                    restored += 1
+            key = self._path_key(photo.filepath)
+            entry = saved.get(key) if key in added else None
+            if (photo.status != "done" and entry
+                    and entry.get("status") == "done" and "metadata" in entry):
+                meta = entry["metadata"]
+                photo.metadata = PhotoMetadata(
+                    title=meta.get("title", ""),
+                    caption=meta.get("caption", ""),
+                    keywords=meta.get("keywords", []),
+                    posts=dict(meta.get("posts") or {}),
+                    skipped_fields=list(meta.get("skipped_fields") or []),
+                    **{k: meta.get(k) or "" for k in self._TEXT_HISTORY},
+                )
+                photo.status = "done"
+                restored += 1
         if restored > 0:
             self._refresh_photo_table()
             self._refresh_results_table()
@@ -5458,15 +5505,6 @@ class PhotoScribe(QMainWindow):
             self.export_btn.setEnabled(True)
             self.log(f"Resumed progress: {restored} photos already processed.")
         return restored
-
-    def _clear_progress(self):
-        """Delete the progress file."""
-        progress_file = self._get_progress_filepath()
-        if progress_file and os.path.isfile(progress_file):
-            try:
-                os.remove(progress_file)
-            except Exception:
-                pass
 
     # ── Processing ──
 
@@ -5513,9 +5551,12 @@ class PhotoScribe(QMainWindow):
                 "Nothing to generate — tick Title, Caption or Keywords in Settings")
             return
 
-        pending = [p for p in self.photos if p.status != "done"]
+        only = getattr(self, "_force_paths", None)
+        pending = [p for p in self.photos if p.status != "done"
+                   and (not only or p.filepath in only)]
         if not pending:
-            self.status_label.setText("All photos already processed")
+            self.status_label.setText(
+                "All photos already processed. Right-click one to regenerate it")
             return
         if not self._keyword_tree_ready():
             return
@@ -5542,6 +5583,7 @@ class PhotoScribe(QMainWindow):
         self.worker.log_message.connect(self.log)
         self.worker.start()
 
+        self._run_photos = []  # finished in this run
         self._gen_start = time.monotonic()
         self._gen_total = len(pending)
         self._gen_done = 0
@@ -5573,6 +5615,8 @@ class PhotoScribe(QMainWindow):
                 result.keywords = deduplicate_keywords(result.keywords)
             self.photos[index].metadata = result
             self.photos[index].status = "done"
+            self._run_photos.append(self.photos[index])
+            self._save_progress([self.photos[index]])  # in case of a crash
             self._refresh_results_table()  # ready to review straight away
         else:
             self.photos[index].status = "error"
@@ -5638,9 +5682,11 @@ class PhotoScribe(QMainWindow):
         self.worker = None
 
         # Auto-write to files if requested (unattended generate → write)
-        if done > 0 and self.auto_write_check.isChecked():
+        # Only this run's photos: the others were written before, or are
+        # waiting for the user to write them.
+        if self._run_photos and self.auto_write_check.isChecked():
             self.log("Auto-writing metadata to files...")
-            self._write_metadata(auto=True)
+            self._write_metadata(auto=True, photos=self._run_photos)
 
     # ── Results ──
 
@@ -5866,13 +5912,14 @@ class PhotoScribe(QMainWindow):
 
     # ── Write metadata ──
 
-    def _write_metadata(self, auto=False):
+    def _write_metadata(self, auto=False, photos=None):
         if not MetadataWriter.check_exiftool():
             if not auto:
                 self._show_exiftool_missing_dialog()
             return
 
-        completed = [p for p in self.photos if p.status == "done" and p.metadata]
+        completed = [p for p in (self.photos if photos is None else photos)
+                     if p.status == "done" and p.metadata]
         if not completed:
             return
         if not self._keyword_tree_ready():
@@ -5985,6 +6032,8 @@ class PhotoScribe(QMainWindow):
     def _on_write_finished(self, success_count, error_count):
         self.progress_bar.setVisible(False)
         self.write_btn.setEnabled(True)
+        # Includes what was written, which "Add to existing" needs next time
+        self._save_progress()
         self.status_label.setText(f"Written: {success_count} OK, {error_count} errors")
         # Defer cleanup — the thread is still winding down when this signal fires
         QTimer.singleShot(500, lambda: setattr(self, '_write_worker', None))
@@ -5993,8 +6042,6 @@ class PhotoScribe(QMainWindow):
             f"Metadata written to {success_count} file(s).\n"
             f"Errors: {error_count}"
         )
-        if success_count > 0:
-            self._clear_progress()
 
     # ── Export ──
 

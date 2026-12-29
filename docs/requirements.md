@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.7, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.8, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -15,7 +15,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F1 | Accept files and folders by drag and drop or by browsing. Folders are searched recursively. |
 | F2 | Support JPEG, TIFF, PNG, WebP, HEIC/HEIF and the RAW formats in `RAW_EXTENSIONS`. |
 | F3 | Offer to fill Location and Date/Time from dated folder names, without replacing anything the user typed. |
-| F4 | Restore results from an earlier session when the same folder is loaded again. |
+| F4 | Remember which photos were processed, with their results, also after writing or clearing the list. Restore them when they are loaded again. |
 
 ### Generating metadata
 
@@ -30,6 +30,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F10 | Style the file's metadata for a catalogue, stock agencies or Flickr. |
 | F11 | Write optional social posts and alt text. These are never stored in the photo. |
 | F12 | Optionally skip photos that already have a title, a caption and keywords. |
+| F12a | Process every photo that isn't done, or only the one the user picks. Automatic writing covers only the photos processed in that run. |
 | F13 | Recommend a model that fits the computer's memory, and warn when generation is very slow. |
 
 ### Reviewing and exchanging
@@ -80,4 +81,4 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 ## Known gaps
 
 - The OpenAI API option sends photos to a cloud service. This conflicts with the "no data leaves your machine" promise in the README and with the CONTRIBUTING rule against cloud services, both inherited from upstream.
-- If the configured server doesn't answer, the app also tries the default local ports, and changes the backend menu to match the server it finds.
+- If the configured server doesn't answer, the app also tries the default local ports, and changes the backend menu to match the server it finds. The user's address is kept for the next start.

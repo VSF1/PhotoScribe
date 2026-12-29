@@ -108,3 +108,49 @@ def test_menu_is_kept_when_nothing_answers(window):
     window._apply_models(window._model_check, url, ([], "", url))
     assert window.backend_combo.currentIndex() == 1
     assert window.backend == "openai"
+
+
+def _check(w, address, answered):
+    """Look for models at address, with the server at answered replying."""
+    w.ollama_url.setText(address)
+    w._refresh_models()
+    w._apply_models(w._model_check, address, (["m"], "Ollama", answered))
+
+
+def _saved(w):
+    return w.settings.value("ollama_url")
+
+
+def test_server_is_saved_on_connecting(window):
+    _check(window, "http://192.168.1.5:11434", "http://192.168.1.5:11434")
+    assert _saved(window) == "http://192.168.1.5:11434"
+    again = photoscribe.PhotoScribe()
+    again._refresh_timer.stop()
+    assert again.ollama_url.text() == "http://192.168.1.5:11434"
+
+
+def test_a_stand_in_doesnt_replace_the_users_server(window):
+    _check(window, "http://192.168.1.5:11434", LOCAL)
+    assert window.ollama_url.text() == LOCAL
+    window._save_settings()
+    assert _saved(window) == "http://192.168.1.5:11434"
+    assert "kept for the next start" in window.log_text.toPlainText()
+
+
+def test_choosing_another_server_drops_the_old_one(window, qtbot):
+    _check(window, "http://192.168.1.5:11434", LOCAL)
+    window.ollama_url.clear()
+    qtbot.keyClicks(window.ollama_url, "http://10.0.0.2")
+    window._save_settings()
+    assert _saved(window) == "http://10.0.0.2"
+
+    _check(window, "http://192.168.1.5:11434", LOCAL)
+    window.backend_combo.setCurrentIndex(1)
+    window._refresh_timer.stop()
+    window._save_settings()
+    assert _saved(window) == "http://localhost:1234"
+
+
+def test_between_local_servers_the_one_found_is_saved(window):
+    _check(window, LOCAL, "http://localhost:1234")
+    assert _saved(window) == "http://localhost:1234"

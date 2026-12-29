@@ -15,6 +15,10 @@ def _call(name, *args):
     try:
         import keyring
         return getattr(keyring, name)(_SERVICE, _USER, *args)
+    except ImportError as e:
+        raise SecretStoreError(
+            "the keyring package is missing. Run install.bat or install.sh, "
+            "or: pip install keyring") from e
     except Exception as e:  # backends raise many types of their own
         raise SecretStoreError(str(e) or type(e).__name__) from e
 
