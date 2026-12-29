@@ -49,10 +49,33 @@ _real_run = subprocess.run
 _real_popen = subprocess.Popen
 
 
-def _run(*args, **kwargs):
+def _run(cmd, **kwargs):
     if sys.platform == "win32":
         kwargs.setdefault("creationflags", subprocess.CREATE_NO_WINDOW)
-    return _real_run(*args, **kwargs)
+    if os.path.splitext(os.path.basename(cmd[0]))[0].lower() == "exiftool":
+        return _run_exiftool(cmd, **kwargs)
+    return _real_run(cmd, **kwargs)
+
+
+def _run_exiftool(cmd, text=False, **kwargs):
+    """Run ExifTool with its arguments on stdin and all text as UTF-8. On
+    Windows, accents in command-line arguments reach it damaged, file names
+    included, and Python would read its output in the system's code page."""
+    args = [str(a) for a in cmd[1:]]
+    if any("\n" in a or "\r" in a for a in args):
+        # One argument per line, so line breaks in values are sent as HTML
+        # entities (-E). Paths must stay as they are.
+        args = ["-E"] + [
+            MetadataWriter._escape_value(a) if a.startswith("-") and "=" in a
+            else a for a in args]
+    data = "\n".join(args) + "\n"
+    if text or kwargs.get("encoding"):
+        # Bytes that aren't UTF-8, as in some Linux file names, survive this
+        kwargs.update(encoding="utf-8", errors="surrogateescape")
+    else:
+        data = data.encode("utf-8", "surrogateescape")
+    return _real_run([cmd[0], "-charset", "filename=utf8", "-@", "-"],
+                     input=data, **kwargs)
 
 
 def _popen(*args, **kwargs):
@@ -62,7 +85,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.9"
+APP_VERSION = "1.8.5.10"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -2221,7 +2244,7 @@ class MetadataWriter:
                       "-XMP-lr:HierarchicalSubject"]
             tags, seen = [], set()
             for tgt in targets:
-                r = _run([exiftool, "-j", "-sep", "\n"] + fields + [tgt],
+                r = _run([exiftool, "-j"] + fields + [tgt],
                          capture_output=True, text=True, timeout=15)
                 if r.returncode != 0 or not r.stdout:
                     continue
@@ -2354,10 +2377,12 @@ class MetadataWriter:
         sent with HTML escaping (-E)."""
         if not any("\n" in a or "\r" in a for a in args):
             return list(args)
-        return ["-E"] + [
-            a.replace("&", "&amp;").replace("\r\n", "\n")
-             .replace("\r", "\n").replace("\n", "&#xa;")
-            for a in args]
+        return ["-E"] + [MetadataWriter._escape_value(a) for a in args]
+
+    @staticmethod
+    def _escape_value(arg):
+        return (arg.replace("&", "&amp;").replace("\r\n", "\n")
+                .replace("\r", "\n").replace("\n", "&#xa;"))
 
     @staticmethod
     def write_metadata(filepath, metadata: PhotoMetadata, backup=True,
