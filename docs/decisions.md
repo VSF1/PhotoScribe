@@ -133,7 +133,9 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Cost.** The list must be exported again when it changes. Words with a similar meaning aren't matched unless they are synonyms in the list.
 
-**Not built yet.** Mapping unmatched words from a review screen, and suggestions from a local embedding model. Those should stay suggestions, because related words such as "heron" and "egret" aren't the same thing.
+**Later addition.** Unmatched words can be filed from a review window (1.8.5.14). It changes the exported file and makes an import file, and still leaves the Lightroom catalogue alone.
+
+**Not built yet.** Suggestions from a local embedding model. Those should stay suggestions, because related words such as "heron" and "egret" aren't the same thing.
 
 ## 15. Keep the API key in the system keyring
 

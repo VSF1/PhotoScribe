@@ -31,6 +31,7 @@ flowchart LR
 | `photoscribe.py`                                   | Almost all of the app: helpers, workers, ExifTool access and the window |
 | `collapsible_groupbox.py`                          | The collapsible card used in Settings                                   |
 | `keyword_tree.py`                                  | Reads a Lightroom keyword list and matches words to it. Has no Qt code  |
+| `keyword_review.py`                                | Window for filing the AI's new words in the Lightroom keyword list      |
 | `secret_store.py`                                  | Saves the API key in the system keyring                                 |
 | `samples/`                                         | A sample keyword list and Lightroom sidecar, also used by the tests     |
 | `prompt_skills/*.txt`                              | Prompt fragments loaded at start-up                                     |
@@ -140,6 +141,8 @@ Keywords are translated twice:
 1. **When generating**, so Results shows the user's own keywords. A repeated name is shown as its full path.
 2. **When writing**, so typed, imported and earlier keywords are covered too. This fills `PhotoMetadata.keyword_pairs` with the plain name and path of each keyword.
 
+Words that match nothing can be filed with `NewKeywordsDialog` in `keyword_review.py`. In strict mode they are dropped from the keywords, so they are kept in `PhotoMetadata.new_words` and the progress file. `save_additions()` inserts lines into the user's list without touching the others, and collects the additions, with the keywords above them, in a second file for Lightroom to import. Ambiguous words aren't offered, because adding them again wouldn't help.
+
 Before each run, the window reloads the file if it has changed. In strict mode, it stops if the list can't be read.
 
 ## Stored data
@@ -148,7 +151,7 @@ Before each run, the window reloads the file if it has changed. In strict mode, 
 |------------------------------------|---------------------------------------------------------------------------------------|
 | API key                            | The system keyring, through `secret_store.py`. Settings only record that there is one |
 | Settings, presets, vocabulary      | Qt `QSettings("PhotoScribe", "PhotoScribe")`, in the system's usual settings store    |
-| Lightroom keyword list             | The exported file, where the user saved it. Settings hold only its path               |
+| Lightroom keyword list             | The exported file, where the user saved it, with `.bak` and import files beside it. Settings hold only its path               |
 | Processed photos and their results | `.photoscribe_progress.json` in each photo's folder. See below                        |
 | Final metadata                     | The photo or its `.xmp` sidecar                                                       |
 

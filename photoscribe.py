@@ -86,7 +86,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.13"
+APP_VERSION = "1.8.5.14"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -104,7 +104,8 @@ from PySide6.QtGui import (
 )
 
 from collapsible_groupbox import CollapsibleGroupBox
-from keyword_tree import KeywordTree
+from keyword_tree import KeywordTree, save_additions
+from keyword_review import NewKeywordsDialog
 import secret_store
 
 
@@ -853,6 +854,10 @@ class PhotoMetadata:
     # already has rather than blanking it.
     skipped_fields: list = field(default_factory=list)
 
+    # Generated words that strict mode left out because the Lightroom keyword
+    # list doesn't have them, for Review New Keywords.
+    new_words: list = field(default_factory=list)
+
     # [(plain name, hierarchical path)] worked out from the Lightroom keyword
     # list just before writing. None: no list, so write the keywords as they are.
     keyword_pairs: Optional[list] = None
@@ -1513,8 +1518,12 @@ class OllamaWorker(QThread):
                 if kw.lower() not in seen:
                     seen.add(kw.lower())
                     out.append(kw)
+        self._local.new_words = []
         if self.keyword_tree:
             out, unmatched = self.keyword_tree.apply(out, self.strict_keywords)
+            if self.strict_keywords:
+                self._local.new_words = [w for w, meanings in unmatched
+                                         if not meanings]
             for word, meanings in unmatched:
                 key = word.lower()
                 if meanings:
@@ -1531,7 +1540,8 @@ class OllamaWorker(QThread):
         action = "left out" if self.strict_keywords else "kept as new keywords"
         self.log_message.emit(
             f"Not matched to your Lightroom keywords ({action}):\n"
-            + "\n".join(f"  {word} × {n}" for word, n in ranked))
+            + "\n".join(f"  {word} × {n}" for word, n in ranked)
+            + "\nTo add some to your list: Keywords tab → Review New Keywords")
 
     # ── Response parsing (tolerant of small-model malformations) ──
 
@@ -1932,6 +1942,9 @@ class OllamaWorker(QThread):
                         keywords=self._clean_keywords(
                             data.get("keywords") or [],
                             extra_keywords=face_tags)
+                        if self.generate_keywords else [],
+                        # Set by _clean_keywords, just above
+                        new_words=self._local.new_words
                         if self.generate_keywords else [],
                         posts=posts,
                         skipped_fields=self._unwanted_fields(),
@@ -3982,6 +3995,13 @@ class PhotoScribe(QMainWindow):
         self.remove_tree_btn = QPushButton("Remove")
         self.remove_tree_btn.clicked.connect(lambda: self._set_keyword_tree(""))
         lr_row.addWidget(self.remove_tree_btn)
+        self.new_keywords_btn = QPushButton("Review New Keywords…")
+        self.new_keywords_btn.setToolTip(
+            "Go through the words the AI used that aren't in your list, and add\n"
+            "the useful ones as keywords or synonyms. Also makes a file to\n"
+            "import into Lightroom.")
+        self.new_keywords_btn.clicked.connect(self._review_new_keywords)
+        lr_row.addWidget(self.new_keywords_btn)
         self.keyword_tree_label = QLabel()
         lr_row.addWidget(self.keyword_tree_label, 1)
         lr_layout.addLayout(lr_row)
@@ -5683,6 +5703,7 @@ class PhotoScribe(QMainWindow):
                 **{k: getattr(photo.metadata, k)
                    for k in self._TEXT_HISTORY},
                 "skipped_fields": photo.metadata.skipped_fields,
+                "new_words": photo.metadata.new_words,
             }
         if photo.error_msg:
             entry["error_msg"] = photo.error_msg
@@ -5713,6 +5734,7 @@ class PhotoScribe(QMainWindow):
                     keywords=meta.get("keywords", []),
                     posts=dict(meta.get("posts") or {}),
                     skipped_fields=list(meta.get("skipped_fields") or []),
+                    new_words=list(meta.get("new_words") or []),
                     **{k: meta.get(k) or "" for k in self._TEXT_HISTORY},
                 )
                 photo.status = "done"
@@ -6543,7 +6565,95 @@ class PhotoScribe(QMainWindow):
         self.keyword_tree_label.setText(text)
         self.keyword_tree_label.setToolTip(path)
         self.remove_tree_btn.setEnabled(bool(path))
+        self.new_keywords_btn.setEnabled(self._keyword_tree is not None)
         self.strict_keywords_check.setEnabled(bool(path))
+
+    def _new_keywords(self):
+        """[(word, number of photos)] of the words on processed photos that
+        the Lightroom keyword list doesn't have, most used first."""
+        counts, spelling = {}, {}
+        for photo in self._get_completed_photos():
+            words = {w.lower(): w for w in
+                     [*photo.metadata.keywords, *photo.metadata.new_words]}
+            for key, word in words.items():
+                spelling.setdefault(key, word)
+                counts[key] = counts.get(key, 0) + 1
+        found = []
+        for key, count in counts.items():
+            match = self._keyword_tree.match(key)
+            if not match.keyword and not match.candidates:
+                found.append((spelling[key], count))
+        return sorted(found, key=lambda item: (-item[1], item[0].lower()))
+
+    def _review_new_keywords(self):
+        if self.worker is not None or getattr(self, "_write_worker", None) is not None:
+            self.status_label.setText(
+                "Wait for the photos to finish before reviewing keywords")
+            return
+        self._refresh_keyword_tree()
+        if not self._keyword_tree:
+            return
+        words = self._new_keywords()
+        if not words:
+            QMessageBox.information(
+                self, "Review New Keywords",
+                "The processed photos have no words that are missing from your "
+                "Lightroom keyword list.")
+            return
+        dialog = NewKeywordsDialog(self._keyword_tree, words, self)
+        if not dialog.exec() or not dialog.additions:
+            return
+        try:
+            import_path, photos = self._add_new_keywords(dialog.additions)
+        except (OSError, ValueError) as e:
+            self.log(f"Could not add to the keyword list: {e}")
+            QMessageBox.warning(self, "Review New Keywords",
+                                f"Nothing was added to your keyword list.\n\n{e}")
+            return
+        count = len(dialog.additions)
+        text = (f"Added {count} word{'s' if count != 1 else ''} to your keyword list."
+                "\n\nTo add them to Lightroom's keyword list, choose Metadata → "
+                f"Import Keywords there and pick:\n{import_path}\n\nDo this "
+                "before you export your keywords from Lightroom again.")
+        if not photos:
+            QMessageBox.information(self, "Review New Keywords", text)
+        elif QMessageBox.question(
+                self, "Review New Keywords",
+                f"{text}\n\n{len(photos)} processed photo"
+                f"{'s' if len(photos) != 1 else ''} now ha"
+                f"{'ve' if len(photos) != 1 else 's'} these keywords in Results. "
+                "Write to the files now? Afterwards, select the photos in "
+                "Lightroom and choose Metadata → Read Metadata from File. If "
+                "you have edited them there, choose Save Metadata to File "
+                "before writing.") == QMessageBox.Yes:
+            self._write_metadata(photos=photos)
+
+    def _add_new_keywords(self, additions):
+        """Save [(the AI's word, Addition)] to the keyword list and give the
+        keywords to the photos the words came from. Returns the file to import
+        into Lightroom and those photos."""
+        import_path = save_additions(
+            self._keyword_tree_path, [a for _, a in additions])
+        self._keyword_tree_mtime = None  # read it again
+        self._refresh_keyword_tree()
+        self.log(f"Added {len(additions)} words to {self._keyword_tree_path}. "
+                 f"To import into Lightroom: {import_path}")
+        tree = self._keyword_tree
+        added = {word.lower(): a.word for word, a in additions}
+        changed = []
+        for photo in self._get_completed_photos():
+            meta = photo.metadata
+            mine = [w for w in meta.new_words if w.lower() in added]
+            if not mine and not any(k.lower() in added for k in meta.keywords):
+                continue
+            meta.keywords = tree.apply(
+                [added.get(w.lower(), w) for w in [*meta.keywords, *mine]])[0]
+            meta.new_words = [w for w in meta.new_words if w not in mine]
+            changed.append(photo)
+            if meta is self._detail_metadata:
+                self._load_detail(photo)
+        self._save_progress(changed)
+        return import_path, changed
 
     def _strict_keywords(self):
         return bool(self._keyword_tree_path
