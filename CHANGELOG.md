@@ -2,6 +2,15 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.13] — 2026-12-31
+
+### Changed
+- **Less waiting between photos.** The people, keywords, date and place already on a photo are now read with one start of ExifTool instead of up to six. This, the place lookup and the prompt are all done while the model works on the previous photo.
+- **The Log shows where the time goes:** for each photo and for the whole run, the time taken by the AI model, by preparing the photo, and how much of that was waited for. It also shows how long each write took.
+
+### Fixed
+- ***Incorporate existing face tags* works.** It asked ExifTool for a tag that doesn't exist, so it never found any names. Names from face tags, also those in a RAW file's sidecar, are now added to the keywords. With a Lightroom keyword list in strict mode, only names in the list are kept.
+
 ## [1.8.5.12] — 2026-12-31
 
 ### Fixed

@@ -54,7 +54,7 @@ All of these are in `photoscribe.py`.
 
 ## Threads
 
-The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. Short network lookups (models and place names) use a plain Python thread in the same way. `OllamaWorker` prepares the next image on a helper thread while the model works on the current one. With *Parallel photos* above 1, it generates that many photos at once on a thread pool, each through `_generate_one()`. What belongs to a single call (its token budget and speed) is kept per thread, and shared counters are changed under a lock. Results can then arrive in any order, so the window finds each photo by its index.
+The window runs on Qt's main thread. Each long task runs in a `QThread` and reports back through signals, so workers never touch widgets. Short network lookups (models and place names) use a plain Python thread in the same way. `OllamaWorker` prepares the next photo (`_prepare()`: image, metadata, place lookup and prompt) on a helper thread while the model works on the current one. Its metadata reads share one ExifTool start through `read_together()`. With *Parallel photos* above 1, it generates that many photos at once on a thread pool, each through `_generate_one()`. What belongs to a single call (its token budget and speed) is kept per thread, and shared counters are changed under a lock. Results can then arrive in any order, so the window finds each photo by its index.
 
 Writing has its own thread, `MetadataWriteWorker`. It can run while photos are generated, but only one runs at a time.
 
