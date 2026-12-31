@@ -25,7 +25,7 @@ from datetime import datetime as _datetime, timezone, timedelta
 import bisect
 
 import requests
-from PIL import Image
+from PIL import Image, ImageOps
 
 # RAW support (optional but recommended)
 try:
@@ -85,7 +85,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.11"
+APP_VERSION = "1.8.5.12"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -126,6 +126,94 @@ RAW_EXTENSIONS = {
     ".dng", ".pef", ".srw", ".x3f", ".3fr", ".mrw", ".nrw",
     ".raw", ".sr2", ".srf", ".erf",
 }
+
+
+# Previews smaller than this are too small for useful analysis
+_MIN_PREVIEW = 512
+# Previews sit near the start of most RAW files, before the sensor data
+_PREVIEW_SEARCH_BYTES = 4 * 1024 * 1024
+# LibRaw's rotation codes as EXIF orientations
+_FLIP_TO_EXIF = {3: 3, 5: 8, 6: 6}
+
+
+def _smaller_preview(filepath, largest, size):
+    """The smallest JPEG preview in a RAW file that is still about `size`
+    pixels or more, or None. `largest` is the size of the largest preview.
+    LibRaw only gives the largest, often as big as the photo itself."""
+    with open(filepath, "rb") as f:
+        data = f.read(_PREVIEW_SEARCH_BYTES)
+    best = None
+    pos = data.find(b"\xff\xd8\xff")
+    while pos >= 0:
+        try:
+            img = Image.open(BytesIO(memoryview(data)[pos:]), formats=["JPEG"])
+            # The same shape, so not a cropped or padded version
+            same = abs(img.width * largest[1] / (img.height * largest[0]) - 1) < 0.03
+            if (same and max(_MIN_PREVIEW, size * 0.9) <= max(img.size)
+                    < max(best.size if best else largest)):
+                img.load()  # fails if it's cut off or not really an image
+                best = img
+        except Exception:
+            pass
+        pos = data.find(b"\xff\xd8\xff", pos + 3)
+    return best
+
+
+def _raw_preview(filepath, size):
+    """The preview embedded in a RAW file, turned upright, or None."""
+    with rawpy.imread(filepath) as raw:
+        thumb = raw.extract_thumb()
+        flip = raw.sizes.flip
+    if thumb.format == rawpy.ThumbFormat.JPEG:
+        img = Image.open(BytesIO(thumb.data))
+        orientation = img.getexif().get(0x0112)
+    else:
+        img, orientation = Image.fromarray(thumb.data), None
+    if max(img.size) < _MIN_PREVIEW:
+        return None
+    # Some previews leave the rotation to the RAW file's own tag
+    sideways = flip in (5, 6) and img.width > img.height
+    if (orientation is None and flip == 3) or (orientation in (None, 1) and sideways):
+        orientation = _FLIP_TO_EXIF[flip]
+    smaller = (_smaller_preview(filepath, img.size, size)
+               if max(img.size) > size else None)
+    if smaller is not None:
+        img = smaller
+    elif img.format == "JPEG":
+        # Decode at a reduced size, but never below the one asked for
+        scale = size / max(img.size)
+        img.draft("RGB", (int(img.width * scale), int(img.height * scale)))
+    img = img.convert("RGB")
+    # Set on the image, as a smaller preview often has no tag of its own
+    img.getexif()[0x0112] = orientation or 1
+    return ImageOps.exif_transpose(img)
+
+
+def load_photo_image(filepath, size):
+    """A photo as an upright RGB image, for the model and for Results. RAW
+    files give their embedded preview, at about `size` pixels or more if there
+    is one. The image isn't reduced to `size` here."""
+    if Path(filepath).suffix.lower() not in RAW_EXTENSIONS:
+        img = Image.open(filepath)
+        img.load()  # turns TIFFs upright by itself, and clears their tag
+        return ImageOps.exif_transpose(img).convert("RGB")
+    if not HAS_RAWPY:
+        raise RuntimeError("rawpy not installed. Run: pip install rawpy")
+    # Prefer the preview: it's fast and avoids LibRaw postprocess edge cases
+    # (some DNGs — phone/linear/HDR — decode dark or blank, which makes the AI
+    # return nothing).
+    try:
+        img = _raw_preview(filepath, size)
+    except Exception:
+        img = None
+    if img is None:
+        with rawpy.imread(filepath) as raw:
+            img = Image.fromarray(raw.postprocess(  # turns it upright too
+                use_camera_wb=True,
+                half_size=True,  # Faster, plenty for AI analysis
+                no_auto_bright=False,
+            ))
+    return img
 
 
 def _is_supported_file(path) -> bool:
@@ -1083,43 +1171,9 @@ class OllamaWorker(QThread):
                 setattr(meta, name + "_base", existing)
 
     def _encode_image(self, filepath):
-        """Load and resize image for the model. Handles RAW files via rawpy."""
+        """Load and resize image for the model."""
         try:
-            ext = Path(filepath).suffix.lower()
-
-            if ext in RAW_EXTENSIONS:
-                if not HAS_RAWPY:
-                    raise RuntimeError(
-                        f"rawpy not installed. Run: pip install rawpy"
-                    )
-                img = None
-                # Prefer the embedded preview JPEG: it's fast and avoids
-                # LibRaw postprocess edge cases (some DNGs — phone/linear/HDR —
-                # decode dark or blank, which makes the AI return nothing).
-                try:
-                    with rawpy.imread(filepath) as raw:
-                        thumb = raw.extract_thumb()
-                    if thumb.format == rawpy.ThumbFormat.JPEG:
-                        img = Image.open(BytesIO(thumb.data)).convert("RGB")
-                    elif thumb.format == rawpy.ThumbFormat.BITMAP:
-                        img = Image.fromarray(thumb.data)
-                    # Ignore tiny previews — too small for useful analysis
-                    if img is not None and max(img.size) < 512:
-                        img = None
-                except Exception:
-                    img = None
-                # Fall back to a full RAW decode if there's no usable preview
-                if img is None:
-                    with rawpy.imread(filepath) as raw:
-                        rgb = raw.postprocess(
-                            use_camera_wb=True,
-                            half_size=True,  # Faster, plenty for AI analysis
-                            no_auto_bright=False,
-                        )
-                    img = Image.fromarray(rgb)
-            else:
-                img = Image.open(filepath)
-                img = img.convert("RGB")
+            img = load_photo_image(filepath, self.image_size)
 
             # Resize to configured max dimension on longest side
             if max(img.size) > self.image_size:
@@ -4630,11 +4684,15 @@ class PhotoScribe(QMainWindow):
         """replace, keep or add, for "title" or "caption"."""
         return self.text_mode_combos[name].currentData() or "replace"
 
+    def _image_size(self):
+        """Longest side, in pixels, of the images sent to the model."""
+        return {0: 512, 1: 1024, 2: 2048}.get(
+            self.image_size_combo.currentIndex(), 1024)
+
     def _worker_settings(self, post_targets, posts_only=False, photos=None):
         """Everything a generation run needs from the UI, shared by Generate
         and by Write posts so the two can't drift apart."""
         max_tokens_map = {0: 2048, 1: 4096, 2: 8192}
-        image_size_map = {0: 512, 1: 1024, 2: 2048}
         base = 1024 if posts_only else max_tokens_map.get(
             self.response_length_combo.currentIndex(), 2048)
         return dict(
@@ -4648,8 +4706,7 @@ class PhotoScribe(QMainWindow):
                 if self.backend == "openai_api" else None),
             timeout=self.timeout_spinbox.value(),
             parallel=self.parallel_spinbox.value(),
-            image_size=image_size_map.get(
-                self.image_size_combo.currentIndex(), 1024),
+            image_size=self._image_size(),
             prompt_skills=self._prompt_skills,
             use_face_tags=self.face_tags_check.isChecked(),
             generate_title=self.generate_title_check.isChecked(),
@@ -5988,15 +6045,8 @@ class PhotoScribe(QMainWindow):
             self.detail_preview.setPixmap(self._preview_cache[filepath])
             return
         try:
-            ext = Path(filepath).suffix.lower()
-            if ext in RAW_EXTENSIONS and HAS_RAWPY:
-                with rawpy.imread(filepath) as raw:
-                    rgb = raw.postprocess(use_camera_wb=True, half_size=True)
-                img = Image.fromarray(rgb)
-            else:
-                img = Image.open(filepath)
-            if img.mode != "RGB":
-                img = img.convert("RGB")
+            # The same picture the model gets
+            img = load_photo_image(filepath, self._image_size())
             max_w, max_h = 720, 380
             ratio = min(max_w / img.width, max_h / img.height)
             if ratio < 1:

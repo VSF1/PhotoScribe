@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.11, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.12, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
