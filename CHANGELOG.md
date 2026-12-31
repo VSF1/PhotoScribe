@@ -2,6 +2,11 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.14] — 2026-12-31
+
+### Added
+- **Review New Keywords** (Keywords tab): lists the words the AI used that aren't in your Lightroom keyword list, and how many photos have each. Add the useful ones as a new keyword or as a synonym. PhotoScribe updates its list, keeping the previous version as `.bak`, gives the keywords to the photos they came from, and makes a small file to import into Lightroom. In strict mode, words are remembered from this version on, so photos processed earlier don't show any.
+
 ## [1.8.5.13] — 2026-12-31
 
 ### Changed

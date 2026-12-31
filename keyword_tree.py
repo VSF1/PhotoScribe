@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 SEP = "|"  # Lightroom's separator in lr:hierarchicalSubject
+TOP_LEVEL = "(top level)"  # an Addition's target when it has no parent
 
 # Different spellings of one word. A list rather than rules, because rules
 # such as our -> or also turn "tour" into "tor".
@@ -64,6 +65,14 @@ class Keyword:
     def path(self):
         above = self.parent.path + SEP if self.parent else ""
         return above + self.name
+
+
+@dataclass
+class Addition:
+    """A word to add to the list."""
+    word: str
+    kind: str  # "under": a new keyword below target. "synonym": of target
+    target: str  # a keyword's path, or TOP_LEVEL
 
 
 @dataclass
@@ -169,6 +178,61 @@ class KeywordTree:
             raise ValueError(f"no keywords in {os.path.basename(path)}")
         return tree
 
+    def to_text(self):
+        """The list in the text form that Lightroom imports."""
+        below = {}
+        for kw in self.keywords:
+            below.setdefault(id(kw.parent) if kw.parent else None, []).append(kw)
+        lines = []
+
+        def write(kw, depth):
+            tabs = "\t" * depth
+            lines.append(tabs + (f"[{kw.name}]" if kw.heading else kw.name))
+            lines.extend(f"{tabs}\t{{{s}}}" for s in kw.synonyms)
+            for child in below.get(id(kw), []):
+                write(child, depth + 1)
+        for kw in below.get(None, []):
+            write(kw, 0)
+        return "\n".join(lines) + "\n"
+
+    def find(self, text):
+        """A keyword, headings included, by its path or unambiguous name."""
+        wanted = SEP.join(_fold(p) for p in text.split(SEP))
+        for kw in self.keywords:
+            if _fold(kw.path) == wanted:
+                return kw
+        named = [kw for kw in self.keywords if _fold(kw.name) == wanted]
+        return named[0] if len(named) == 1 else self.match(text).keyword
+
+    def suggest_parent(self, word):
+        """Path of the keyword a phrase probably belongs under, going by its
+        last word: "fishing boat" under "boat". Otherwise empty."""
+        parts = word.split()
+        kw = self.match(parts[-1]).keyword if len(parts) > 1 else None
+        return kw.path if kw else ""
+
+    def check_addition(self, addition):
+        """The addition with its target as a full path. Raises ValueError, with
+        a message for the user, if it can't be added."""
+        word, target = addition.word, addition.target.strip()
+        # Lightroom calls the whole file corrupt if a name has a comma
+        if not word or re.search(r"[,;|<>{}\[\]\t\r\n*]", word):
+            raise ValueError(f"“{word}” can't be a Lightroom keyword. Remove "
+                             "characters such as , ; | < > * and brackets.")
+        found = self.match(word)
+        if found.keyword or found.candidates:
+            there = found.keyword or found.candidates[0]
+            raise ValueError(f"“{word}” is already in your list: {there.path}")
+        if target == TOP_LEVEL and addition.kind == "under":
+            return addition
+        kw = self.find(target) if target else None
+        if not kw:
+            raise ValueError(f"Choose a keyword from your list for “{word}”.")
+        if addition.kind == "synonym" and kw.heading:
+            raise ValueError(f"“{kw.name}” is only a group name, so “{word}” "
+                             "can't be its synonym. Choose another keyword.")
+        return Addition(word, addition.kind, kw.path)
+
     def label(self, kw):
         """How a keyword is shown: its name, or its full path if the name
         alone would mean something else or be ambiguous."""
@@ -224,3 +288,107 @@ class KeywordTree:
             kw = self.match(label).keyword
             out.append((kw.name, kw.path) if kw else (label, label))
         return out
+
+
+def add_to_text(text, additions):
+    """The keyword file's text, in either form, with checked additions
+    inserted. All other lines stay as they are. Raises ValueError if a target
+    is no longer in it."""
+    newline = "\r\n" if "\r\n" in text else "\n"
+    lines = re.split(r"\r?\n", text)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    plain = text.lstrip("\ufeff")
+    csv = _csv_to_text(plain) != plain
+    where, open_levels = {}, []  # path -> [line for synonyms, for keywords, tabs]
+    for n, line in enumerate(lines):
+        if csv:
+            row = _CSV_ROW.fullmatch(line)
+            if n == 0 or not row:
+                continue
+            line = row.group(2)
+            if len(line) > 1 and line[0] == line[-1] == '"':
+                line = line[1:-1].replace('""', '"')
+        elif n == 0:
+            line = line.lstrip("\ufeff")
+        name = line.strip()
+        if not name:
+            continue
+        indent = line[:len(line) - len(line.lstrip())]
+        while open_levels and len(open_levels[-1][0]) >= len(indent):
+            open_levels.pop()
+        above = open_levels[-1][1] if open_levels else None
+        if name.startswith("{") and name.endswith("}"):
+            if above in where and where[above][1] == n:
+                where[above][1] = n + 1  # keywords go below the synonyms
+            continue
+        if name.startswith("[") and name.endswith("]"):
+            name = name[1:-1].strip()
+        path = above + SEP + name if above else name
+        where.setdefault(path, [n + 1, n + 1, indent + "\t"])
+        open_levels.append((indent, path))
+
+    inserts = {}  # line number -> [synonym lines, keyword lines]
+    for a in additions:
+        if a.target == TOP_LEVEL:
+            spot, tabs = (len(lines), len(lines)), ""
+        elif a.target in where:
+            *spot, tabs = where[a.target]
+        else:
+            raise ValueError(f"“{a.target}” is no longer in your keyword list.")
+        synonym = a.kind == "synonym"
+        new = tabs + (f"{{{a.word}}}" if synonym else a.word)
+        if csv:
+            new = (",,,," if synonym else "Y,Y,Y,N,") + new
+        inserts.setdefault(spot[0 if synonym else 1], [[], []])[not synonym].append(new)
+    out = []
+    for n in range(len(lines) + 1):
+        for group in inserts.get(n, ()):
+            out.extend(group)
+        out.extend(lines[n:n + 1])
+    return newline.join(out) + newline
+
+
+def additions_only(tree, additions, earlier=None):
+    """A small tree to import into Lightroom: the additions with the keywords
+    above them, on top of an earlier such tree."""
+    merged = {}
+
+    def include(kw):
+        parent = include(kw.parent) if kw.parent else None
+        copy = merged.get(kw.path)
+        if copy is None:
+            copy = merged[kw.path] = Keyword(kw.name, parent, [], kw.heading)
+        copy.synonyms += [s for s in kw.synonyms if s not in copy.synonyms]
+        return copy
+    for kw in earlier.keywords if earlier else []:
+        include(kw)
+    for a in additions:
+        target = include(tree.find(a.target)) if a.target != TOP_LEVEL else None
+        if a.kind == "synonym":
+            if a.word not in target.synonyms:
+                target.synonyms.append(a.word)
+        else:
+            include(Keyword(a.word, target))
+    return KeywordTree(list(merged.values()))
+
+
+def save_additions(path, additions):
+    """Add to the keyword list at path, keeping the previous version as .bak,
+    and to the file for importing into Lightroom. Returns that file's path.
+    Raises OSError or ValueError, in which case the list is unchanged."""
+    with open(path, encoding="utf-8", newline="") as f:
+        old = f.read()
+    new = add_to_text(old, additions)
+    import_path = os.path.splitext(path)[0] + " - new for Lightroom.txt"
+    try:
+        earlier = KeywordTree.load(import_path)
+    except FileNotFoundError:
+        earlier = None
+    small = additions_only(KeywordTree.parse(old), additions, earlier).to_text()
+    for target, text in ((path + ".bak", old), (import_path, small), (path, new)):
+        # Replaced in one go: a crash can't leave half a file
+        with open(target + ".tmp", "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        os.replace(target + ".tmp", target)
+    return import_path

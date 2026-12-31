@@ -210,7 +210,18 @@ If you keep a structured keyword list in Lightroom Classic, PhotoScribe can use 
 2. In PhotoScribe's **Keywords** tab, press **Import Lightroom Keywords…** and pick that file. Both text (`.txt`) and CSV (`.csv`) lists work.
 3. Tick **Strict** if only keywords from the list should ever be written.
 
-Generated keywords are matched to yours by name, synonym, plural or British/American spelling, so "seagulls" becomes your `Gull`, stored as `Animals|Birds|Gull`. After generating, the **Log** lists the words that didn't match. Adding the useful ones to Lightroom as keywords or synonyms improves the next run: export to the same file and PhotoScribe picks up the changes.
+Generated keywords are matched to yours by name, synonym, plural or British/American spelling, so "seagulls" becomes your `Gull`, stored as `Animals|Birds|Gull`. After generating, the **Log** lists the words that didn't match.
+
+To add the useful ones to your list:
+
+1. In the **Keywords** tab, press **Review New Keywords…**.
+2. For each word you want, choose *New keyword under* or *Synonym of*, then find the keyword in your list by typing part of its name. Words left on *Skip* aren't added.
+3. Press **Save**. PhotoScribe adds the words to its list and to the photos they came from, and offers to write those photos.
+4. In Lightroom, choose **Metadata → Import Keywords** and pick the file ending in `- new for Lightroom.txt`, next to your list. Do this before you export your keywords again, or the new export won't have them. Then check that new synonyms arrived. If one is missing, add it in Lightroom's keyword settings.
+
+5. If you wrote the photos, select them in Lightroom and choose **Metadata → Read Metadata from File** to show their new keywords. For photos you have edited in Lightroom, choose **Metadata → Save Metadata to File** before writing, so your edits are kept.
+
+You can also edit your keywords in Lightroom and export to the same file. PhotoScribe picks up the changes.
 
 If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Type the full path in Results, for example `Food|Fruit|Orange`. The exception is a keyword lying loose at the top level: the one in your hierarchy is used instead.
 
