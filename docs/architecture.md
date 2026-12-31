@@ -64,7 +64,7 @@ On close, the window asks for confirmation if a write is running, saves settings
 
 1. The window collects its options in `_worker_settings()`. Generate and Write posts both use it.
 2. The worker takes every photo that isn't done, or only those in `force_paths` when the user picked one. If the user chose to skip photos that already have metadata, it reads them in bulk and leaves them out.
-3. The image is converted to JPEG and reduced to 512, 1024 or 2048 pixels on its longest side. RAW files use their embedded preview when it is large enough.
+3. The image is converted to JPEG and reduced to 512, 1024 or 2048 pixels on its longest side. `load_photo_image()` reads it, turned upright by its rotation tag. RAW files use the smallest embedded preview that is at least about that size, or else the largest one. They are only developed when no preview reaches 512 pixels. LibRaw gives only the largest preview, so smaller ones are looked for in the first 4 MB of the file. Results shows the same picture.
 4. `_build_prompt()` assembles the text for that photo.
 5. The worker calls `/api/chat` for Ollama, or `/v1/chat/completions` for the other backends, with a JSON schema for the answer. If the server rejects an optional setting, the request is retried without it.
 6. `_parse_response()` reads the JSON and repairs common mistakes. An unusable answer is retried once with twice the token limit.

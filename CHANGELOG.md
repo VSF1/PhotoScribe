@@ -2,6 +2,15 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.12] — 2026-12-31
+
+### Fixed
+- **Portrait photos reach the AI model upright.** The rotation tag that cameras store was ignored, so portrait shots, both JPEG and RAW, could be sent sideways. JPEGs in Results are now shown upright too.
+
+### Changed
+- **RAW files use the smallest embedded preview that is close to the *Image size* setting,** instead of always the largest, which is often as big as the photo itself. If there is only a large one, it is decoded at a reduced size.
+- **Results shows RAW files by the same embedded preview the model gets,** instead of developing the RAW data. It appears faster, with the camera's own colours.
+
 ## [1.8.5.11] — 2026-12-29
 
 ### Added
