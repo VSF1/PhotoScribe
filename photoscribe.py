@@ -13,6 +13,7 @@ import re
 import json
 import base64
 import threading
+from contextlib import contextmanager
 import time
 import traceback
 import subprocess
@@ -85,7 +86,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.12"
+APP_VERSION = "1.8.5.13"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -328,6 +329,91 @@ def deduplicate_keywords(keywords: list) -> list:
     return result
 
 # ─────────────────────────────────────────────────────────
+# Reading a photo's metadata for the prompt
+# ─────────────────────────────────────────────────────────
+
+# What each reader below asks ExifTool for. Their options differ (-n, -struct,
+# -sep), so they stay separate reads.
+_DATE_ARGS = ("-DateTimeOriginal",)
+_GPS_ARGS = ("-n", "-GPSLatitude", "-GPSLongitude")
+# (json-key, exiftool-tag) in the order we want them to appear.
+_LOCATION_FIELDS = (
+    ("Sublocation", "-XMP-iptcCore:Location"),
+    ("Location", "-IPTC:Sub-location"),
+    ("City", "-IPTC:City"),
+    ("City", "-XMP-photoshop:City"),
+    ("State", "-IPTC:Province-State"),
+    ("State", "-XMP-photoshop:State"),
+    ("Country", "-IPTC:Country-PrimaryLocationName"),
+    ("Country", "-XMP-photoshop:Country"),
+)
+_LOCATION_ARGS = tuple(tag for _, tag in _LOCATION_FIELDS)
+_PERSONS_ARGS = ("-sep", ", ", "-XMP-excire:all", "-XMP-iptcExt:PersonInImage",
+                 "-RegionName")
+# darktable keeps its tags in lr:HierarchicalSubject, so a file tagged there
+# would otherwise look untagged to us.
+_KEYWORDS_ARGS = ("-IPTC:Keywords", "-XMP-dc:Subject",
+                  "-XMP-lr:HierarchicalSubject")
+# -struct is crucial to get the structured data for regions
+_FACES_ARGS = ("-struct", "-XMP-mwg-rs:RegionInfo")
+
+_read_ahead = threading.local()  # .found: {(args, file): entry}
+
+
+def _exif_entry(args, target, timeout=15):
+    """The tags one ExifTool read finds in one file, or {}."""
+    found = getattr(_read_ahead, "found", None) or {}
+    if (args, str(target)) in found:
+        return found[args, str(target)]
+    exiftool = MetadataWriter.find_exiftool() or "exiftool"
+    result = _run([exiftool, "-j", *args, str(target)],
+                  capture_output=True, text=True, timeout=timeout)
+    if result.returncode != 0 or not result.stdout:
+        return {}
+    data = json.loads(result.stdout)
+    return data[0] if data else {}
+
+
+@contextmanager
+def read_together(filepath, reads):
+    """Do several reads of a photo and its sidecars with one ExifTool start,
+    which takes far longer than a read. Inside the block, and on this thread
+    only, the readers use what was found. If anything goes wrong they read for
+    themselves, as they do elsewhere."""
+    found = {}
+    try:
+        exiftool = MetadataWriter.find_exiftool()
+        targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
+        wanted = [(args, target) for args in reads for target in targets]
+        if exiftool and len(wanted) > 1:
+            cmd = [exiftool]
+            for n, (args, target) in enumerate(wanted):
+                if n:
+                    cmd.append("-execute")
+                # -echo3 prints after the read, to tell the answers apart
+                cmd += ["-charset", "filename=utf8", "-echo3", f"{{read{n}}}",
+                        "-j", *args, target]
+            # The first answer may be empty, so its mark needs a line break too
+            out = "\n" + _run(
+                cmd, capture_output=True, text=True, timeout=30).stdout
+            answers = {}
+            for n, key in enumerate(wanted):
+                answer, mark, out = out.partition(f"\n{{read{n}}}")
+                if not mark:
+                    raise ValueError("ExifTool stopped early")
+                data = json.loads(answer) if answer.strip() else []
+                answers[key] = data[0] if data else {}
+            found = answers
+    except Exception:
+        pass
+    _read_ahead.found = found
+    try:
+        yield
+    finally:
+        _read_ahead.found = None
+
+
+# ─────────────────────────────────────────────────────────
 # EXIF date reading
 # ─────────────────────────────────────────────────────────
 
@@ -345,16 +431,7 @@ def read_exif_date(filepath: str, with_time: bool = False) -> Optional[str]:
     targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
     for tgt in targets:
         try:
-            result = _run(
-                [exiftool, "-j", "-DateTimeOriginal", tgt],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode != 0:
-                continue
-            data = json.loads(result.stdout)
-            if not data:
-                continue
-            dto = data[0].get("DateTimeOriginal", "")
+            dto = _exif_entry(_DATE_ARGS, tgt).get("DateTimeOriginal", "")
             if not dto or ":" not in dto:
                 continue
             chunks = str(dto).split(" ")
@@ -395,17 +472,10 @@ def read_gps_coordinates(filepath: str) -> Optional[tuple]:
     targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
     for tgt in targets:
         try:
-            result = _run(
-                [exiftool, "-j", "-n", "-GPSLatitude", "-GPSLongitude", tgt],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                data = json.loads(result.stdout)
-                if data:
-                    lat = data[0].get("GPSLatitude")
-                    lon = data[0].get("GPSLongitude")
-                    if lat is not None and lon is not None:
-                        return (float(lat), float(lon))
+            entry = _exif_entry(_GPS_ARGS, tgt)
+            lat, lon = entry.get("GPSLatitude"), entry.get("GPSLongitude")
+            if lat is not None and lon is not None:
+                return (float(lat), float(lon))
         except Exception:
             continue
     return None
@@ -421,34 +491,16 @@ def read_location_fields(filepath: str) -> Optional[str]:
     exiftool = MetadataWriter.find_exiftool()
     if not exiftool:
         return None
-    # (json-key, exiftool-tag) in the order we want them to appear.
-    fields = [
-        ("Sublocation", "-XMP-iptcCore:Location"),
-        ("Location", "-IPTC:Sub-location"),
-        ("City", "-IPTC:City"),
-        ("City", "-XMP-photoshop:City"),
-        ("State", "-IPTC:Province-State"),
-        ("State", "-XMP-photoshop:State"),
-        ("Country", "-IPTC:Country-PrimaryLocationName"),
-        ("Country", "-XMP-photoshop:Country"),
-    ]
     targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
     # Collect the first non-empty value per conceptual slot, preserving order
     # and de-duplicating (IPTC and XMP usually mirror each other).
     slots = ["", "", "", ""]  # sublocation, city, state, country
     slot_index = {"Sublocation": 0, "Location": 0, "City": 1,
                   "State": 2, "Country": 3}
-    args = [exiftool, "-j"] + [tag for _, tag in fields]
     for tgt in targets:
         try:
-            result = _run(args + [tgt], capture_output=True, text=True, timeout=10)
-            if result.returncode != 0 or not result.stdout:
-                continue
-            data = json.loads(result.stdout)
-            if not data:
-                continue
-            entry = data[0]
-            for jkey, tag in fields:
+            entry = _exif_entry(_LOCATION_ARGS, tgt)
+            for jkey, tag in _LOCATION_FIELDS:
                 idx = slot_index[jkey]
                 if slots[idx]:
                     continue
@@ -1773,9 +1825,37 @@ class OllamaWorker(QThread):
             )
         return content or msg.get("reasoning_content", "")
 
-    def _generate_one(self, i, photo, img_b64, call_fn):
-        """Generate and report one photo. Returns the seconds it took, or None
-        if it failed. Runs on several threads at once when `parallel` > 1."""
+    def _reads_for_prompt(self):
+        """The metadata reads that preparing a photo will need."""
+        reads = [_KEYWORDS_ARGS]
+        if self.use_face_tags:
+            reads.append(_FACES_ARGS)
+        if self.describe_people:
+            reads.append(_PERSONS_ARGS)
+        if self.gps_lookup and (self.gps_overwrite or not self.has_manual_location):
+            reads += [_LOCATION_ARGS, _GPS_ARGS]
+        if self.exif_date and not self.has_manual_date:
+            reads.append(_DATE_ARGS)
+        return reads
+
+    def _prepare(self, photo):
+        """Everything one photo's model call needs. Runs while the model works
+        on an earlier photo. Returns (image, prompt, face tags, seconds)."""
+        started = time.monotonic()
+        img_b64 = self._encode_image(photo.filepath)
+        with read_together(photo.filepath, self._reads_for_prompt()):
+            face_tags = (MetadataWriter.read_face_tags(photo.filepath)
+                         if self.use_face_tags else [])
+            prompt = self._build_prompt(photo=photo, face_tags=face_tags)
+        return img_b64, prompt, face_tags, time.monotonic() - started
+
+    def _generate_one(self, i, photo, prepared, photo_start, call_fn):
+        """Generate and report one photo. Returns the seconds it took as
+        (total, preparing, waiting for that, model), or None if it failed.
+        Runs on several threads at once when `parallel` > 1."""
+        img_b64, full_prompt, face_tags, preparing = prepared
+        waited = time.monotonic() - photo_start
+        model_time = 0.0
         name = f"{photo.filename}: " if self._at_once > 1 else ""
 
         def log(message):
@@ -1783,14 +1863,6 @@ class OllamaWorker(QThread):
 
         # Call the AI model with current image
         try:
-            photo_start = time.monotonic()
-
-            # Read face tags if enabled
-            face_tags = []
-            if self.use_face_tags:
-                face_tags = MetadataWriter.read_face_tags(photo.filepath)
-            full_prompt = self._build_prompt(photo=photo, face_tags=face_tags)
-
             log(f"Sending to {self.model}...")
             # Call the model, retrying once if it returns nothing usable.
             meta = None
@@ -1806,6 +1878,7 @@ class OllamaWorker(QThread):
                         "Empty/unparseable response — retrying with a "
                         f"larger token budget ({self._token_budget()})..."
                     )
+                call_start = time.monotonic()
                 try:
                     response_text = call_fn(img_b64, full_prompt)
                 except RuntimeError as e:
@@ -1814,6 +1887,7 @@ class OllamaWorker(QThread):
                     continue
                 finally:
                     self._local.budget_factor = 1
+                    model_time += time.monotonic() - call_start
                 log(
                     f"Response received ({len(response_text)} chars)"
                 )
@@ -1882,8 +1956,12 @@ class OllamaWorker(QThread):
 
             elapsed = time.monotonic() - photo_start
             self.result.emit(i, meta)
-            self.log_message.emit(f"Done: {photo.filename} in {format_seconds(elapsed)}")
-            return elapsed
+            self.log_message.emit(
+                f"Done: {photo.filename} in {format_seconds(elapsed)} "
+                f"(AI model {format_seconds(model_time)}, "
+                f"prepared in {format_seconds(preparing)}, "
+                f"{format_seconds(waited)} of it waited for)")
+            return elapsed, preparing, waited, model_time
 
         except requests.exceptions.ConnectionError:
             log("Connection failed — is your AI backend running?")
@@ -1933,16 +2011,16 @@ class OllamaWorker(QThread):
             return
 
         batch_start = time.monotonic()
-        per_photo_times = []
+        timings = []  # (total, preparing, waiting for that, model) per photo
         waiting = iter(pending)
-        ready = deque()  # (index, photo, image being prepared)
+        ready = deque()  # (index, photo, what is being prepared for it)
 
         def prepare_next(encoder):
             for i, photo in waiting:
                 self.progress.emit(i, "processing")
                 self.log_message.emit(f"Processing: {photo.filename}")
                 ready.append(
-                    (i, photo, encoder.submit(self._encode_image, photo.filepath)))
+                    (i, photo, encoder.submit(self._prepare, photo)))
                 break
 
         def work(encoder):
@@ -1951,19 +2029,21 @@ class OllamaWorker(QThread):
                 with self._lock:
                     if self._cancelled or not ready:
                         return
-                    i, photo, image = ready.popleft()
-                    # Prepare another image while the model works on this one
+                    i, photo, job = ready.popleft()
+                    # Prepare another photo while the model works on this one
                     prepare_next(encoder)
+                photo_start = time.monotonic()
                 try:
-                    img_b64 = image.result()
+                    prepared = job.result()
                 except Exception as e:
                     self.log_message.emit(f"Error: {e}")
                     self.result.emit(i, str(e))
                     continue
-                elapsed = self._generate_one(i, photo, img_b64, call_fn)
-                if elapsed is not None:
+                timing = self._generate_one(
+                    i, photo, prepared, photo_start, call_fn)
+                if timing:
                     with self._lock:
-                        per_photo_times.append(elapsed)
+                        timings.append(timing)
 
         count = self._at_once = min(self.parallel, len(pending))
         with ThreadPoolExecutor(max_workers=min(count, 4)) as encoder:
@@ -1976,20 +2056,20 @@ class OllamaWorker(QThread):
                 with ThreadPoolExecutor(max_workers=count) as pool:
                     for job in [pool.submit(work, encoder) for _ in range(count)]:
                         job.result()
-            for i, _, image in ready:  # stopped before these were sent
-                image.cancel()
+            for i, _, job in ready:  # stopped before these were sent
+                job.cancel()
                 self.progress.emit(i, "pending")
 
         self._log_unmatched()
 
         # Batch timing summary (read by the UI in _on_finished)
         self.batch_total_time = time.monotonic() - batch_start
-        self.batch_processed = len(per_photo_times)
+        self.batch_processed = len(timings)
         self.batch_avg_time = (
-            0.0 if not per_photo_times
+            0.0 if not timings
             # Overlapping photos: what counts is how often one is finished
-            else self.batch_total_time / len(per_photo_times) if count > 1
-            else sum(per_photo_times) / len(per_photo_times)
+            else self.batch_total_time / len(timings) if count > 1
+            else sum(t[0] for t in timings) / len(timings)
         )
         if self.batch_processed:
             self.log_message.emit(
@@ -1997,6 +2077,11 @@ class OllamaWorker(QThread):
                 f"{format_seconds(self.batch_total_time)}, "
                 f"average {format_seconds(self.batch_avg_time)} per photo"
             )
+            _, preparing, waited, model = (
+                format_seconds(sum(part) / len(timings)) for part in zip(*timings))
+            self.log_message.emit(
+                f"On average: AI model {model}, prepared in {preparing}, "
+                f"{waited} of it waited for")
 
         self.finished_all.emit()
 
@@ -2292,22 +2377,13 @@ class MetadataWriter:
         Excire FaceTags, IPTC PersonInImage, MWG face-region names. Returns []
         when nothing is found. Based on @Boui3D's reference in issue #9."""
         try:
-            exiftool = MetadataWriter.find_exiftool() or "exiftool"
             targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
-            fields = ["-XMP-excire:all", "-XMP-iptcExt:PersonInImage", "-RegionName"]
             names, seen = [], set()
             for tgt in targets:
-                r = _run([exiftool, "-j", "-sep", ", "] + fields + [tgt],
-                         capture_output=True, text=True, timeout=15)
-                if r.returncode != 0 or not r.stdout:
-                    continue
                 try:
-                    data = json.loads(r.stdout)
-                except Exception:
+                    entry = _exif_entry(_PERSONS_ARGS, tgt)
+                except ValueError:  # not JSON
                     continue
-                if not data:
-                    continue
-                entry = data[0]
                 for key in ("FaceTags", "PersonInImage", "RegionName"):
                     val = entry.get(key, "")
                     if val and not isinstance(val, list):
@@ -2331,25 +2407,13 @@ class MetadataWriter:
         'a small bird'), which local generalist vision models can't identify on
         their own. Returns [] when nothing is found."""
         try:
-            exiftool = MetadataWriter.find_exiftool() or "exiftool"
             targets = [str(filepath)] + MetadataWriter._sidecar_paths(filepath)
-            # darktable keeps its tags in lr:HierarchicalSubject, so a file
-            # tagged there would otherwise look untagged to us.
-            fields = ["-IPTC:Keywords", "-XMP-dc:Subject",
-                      "-XMP-lr:HierarchicalSubject"]
             tags, seen = [], set()
             for tgt in targets:
-                r = _run([exiftool, "-j"] + fields + [tgt],
-                         capture_output=True, text=True, timeout=15)
-                if r.returncode != 0 or not r.stdout:
-                    continue
                 try:
-                    data = json.loads(r.stdout)
-                except Exception:
+                    entry = _exif_entry(_KEYWORDS_ARGS, tgt)
+                except ValueError:  # not JSON
                     continue
-                if not data:
-                    continue
-                entry = data[0]
                 for key in ("Keywords", "Subject", "HierarchicalSubject"):
                     val = entry.get(key, "")
                     if val and not isinstance(val, list):
@@ -2370,37 +2434,21 @@ class MetadataWriter:
 
     @staticmethod
     def read_face_tags(filepath: str) -> list[str]:
-        """Read person names from XMP face regions (mwg-rs)."""
-        exiftool = MetadataWriter.find_exiftool()
-        if not exiftool:
-            return []
-        try:
-            # -struct is crucial to get the structured data for regions
-            result = _run(
-                [exiftool, "-j", "-struct", "-XMP-mwg-rs:Regions", filepath],
-                capture_output=True, text=True, timeout=10, errors="replace"
-            )
-            if result.returncode != 0:
-                return []
-            data = json.loads(result.stdout)
-            if not data:
-                return []
-            regions_data = data[0].get("Regions")
-            if not regions_data:
-                return []
-            # Regions can be a single dict or a list of dicts
-            region_list = regions_data.get("RegionList", [])
-            if not isinstance(region_list, list):
-                region_list = [region_list]
-            names = []
-            for region in region_list:
-                if isinstance(region, dict):
+        """Person names from the face regions (mwg-rs) in a photo and any
+        co-located XMP sidecar, where RAW files keep them."""
+        names = []
+        for tgt in [str(filepath)] + MetadataWriter._sidecar_paths(filepath):
+            try:
+                info = _exif_entry(_FACES_ARGS, tgt).get("RegionInfo") or {}
+                regions = info.get("RegionList") or []
+                # A single region can be a dict rather than a list of them
+                for region in regions if isinstance(regions, list) else [regions]:
                     name = region.get("Name")
-                    if name and isinstance(name, str) and name.strip():
-                        names.append(name.strip())
-            return list(dict.fromkeys(names))  # Deduplicate
-        except Exception:
-            return []
+                    if name and str(name).strip():
+                        names.append(str(name).strip())
+            except Exception:
+                continue
+        return list(dict.fromkeys(names))  # Deduplicate
 
     @staticmethod
     def _embedded_args(filepath, metadata, backup=True, append_keywords=False,
@@ -6246,6 +6294,7 @@ class PhotoScribe(QMainWindow):
         self._write_worker.file_done.connect(self._on_write_file_done)
         self._write_worker.finished_writing.connect(self._on_write_finished)
         self._write_worker.finished.connect(self._on_write_worker_stopped)
+        self._write_worker.started_at = time.monotonic()
         self._write_worker.start()
         return True
 
@@ -6266,6 +6315,10 @@ class PhotoScribe(QMainWindow):
         # Includes what was written, which "Add to existing" needs next time.
         # The photos may have been cleared from the list since.
         self._save_progress(getattr(worker, "photos", None))
+        if getattr(worker, "started_at", None):
+            took = format_seconds(time.monotonic() - worker.started_at)
+            count = success_count + error_count
+            self.log(f"Writing {count} file{'s' if count != 1 else ''} took {took}")
         if getattr(worker, "auto", False):
             for path in worker.written:
                 self._auto_written[path] = worker.texts[path]
