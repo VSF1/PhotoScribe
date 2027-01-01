@@ -10,6 +10,7 @@ Requires: Python 3.10+, PySide6, Pillow, requests, rawpy, exiftool (system)
 import sys
 import os
 import re
+import copy
 import json
 import base64
 import threading
@@ -86,7 +87,7 @@ def _popen(*args, **kwargs):
 
 
 # Single source of truth for the app version (the build reads this too).
-APP_VERSION = "1.8.5.14"
+APP_VERSION = "1.8.5.15"
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QGridLayout, QLabel, QPushButton, QTextEdit, QLineEdit, QComboBox,
@@ -105,7 +106,10 @@ from PySide6.QtGui import (
 
 from collapsible_groupbox import CollapsibleGroupBox
 from keyword_tree import KeywordTree, save_additions
-from keyword_review import NewKeywordsDialog
+from keyword_ai import GroupSuggester
+from keyword_review import (
+    EditKeywordsDialog, NewKeywordsDialog, SavedChoicesDialog)
+from write_preview import WritePreviewDialog
 import secret_store
 
 
@@ -855,7 +859,7 @@ class PhotoMetadata:
     skipped_fields: list = field(default_factory=list)
 
     # Generated words that strict mode left out because the Lightroom keyword
-    # list doesn't have them, for Review New Keywords.
+    # list doesn't have them or has several, for Review New Keywords.
     new_words: list = field(default_factory=list)
 
     # [(plain name, hierarchical path)] worked out from the Lightroom keyword
@@ -1522,8 +1526,7 @@ class OllamaWorker(QThread):
         if self.keyword_tree:
             out, unmatched = self.keyword_tree.apply(out, self.strict_keywords)
             if self.strict_keywords:
-                self._local.new_words = [w for w, meanings in unmatched
-                                         if not meanings]
+                self._local.new_words = [word for word, _ in unmatched]
             for word, meanings in unmatched:
                 key = word.lower()
                 if meanings:
@@ -1706,7 +1709,6 @@ class OllamaWorker(QThread):
         wanted = [] if self.posts_only else self._wanted_fields()
         if not self.post_targets and len(wanted) == len(self._FIELDS):
             return self._JSON_SCHEMA
-        import copy
         sch = copy.deepcopy(self._JSON_SCHEMA)
         base = sch["schema"]["properties"]
         props = {name: base[name] for name in wanted}
@@ -1720,7 +1722,17 @@ class OllamaWorker(QThread):
         sch["schema"]["required"] = list(props)
         return sch
 
-    def _call_ollama(self, img_b64, full_prompt):
+    _SYSTEM = ("You are a photo metadata generator. Output ONLY a valid JSON "
+               "object — no reasoning, no explanation, no markdown, no text "
+               "before or after the JSON.")
+
+    def ask(self, prompt, system, schema):
+        """A question without a photo. Returns the model's text."""
+        call = (self._call_ollama if self.backend == "ollama"
+                else self._call_openai)
+        return call(None, prompt, system=system, schema=schema)
+
+    def _call_ollama(self, img_b64, full_prompt, system=None, schema=None):
         """Ollama /api/chat format."""
         kwargs = self._request_kwargs()
         payload = {
@@ -1728,18 +1740,18 @@ class OllamaWorker(QThread):
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are a photo metadata generator. Output ONLY a valid JSON object — no reasoning, no explanation, no markdown, no text before or after the JSON.",
+                    "content": system or self._SYSTEM,
                 },
                 {
                     "role": "user",
                     "content": full_prompt,
-                    "images": [img_b64],
+                    **({"images": [img_b64]} if img_b64 else {}),
                 }
             ],
             "stream": False,
             # Constrain output to our schema (Ollama structured outputs). Stops
             # the model returning a prose/bulleted plan instead of JSON.
-            "format": self._schema()["schema"],
+            "format": (schema or self._schema())["schema"],
             "options": {
                 "temperature": 0.3,
                 "num_predict": self._token_budget(),
@@ -1768,7 +1780,7 @@ class OllamaWorker(QThread):
         self._last_rate = (tokens, secs)
         return body.get("message", {}).get("content", "")
 
-    def _call_openai(self, img_b64, full_prompt):
+    def _call_openai(self, img_b64, full_prompt, system=None, schema=None):
         """LM Studio / OpenAI-compatible chat format with vision."""
         kwargs = self._request_kwargs()
         payload = {
@@ -1776,11 +1788,11 @@ class OllamaWorker(QThread):
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are a photo metadata generator. Output ONLY a valid JSON object — no reasoning, no explanation, no markdown, no text before or after the JSON.",
+                    "content": system or self._SYSTEM,
                 },
                 {
                     "role": "user",
-                    "content": [
+                    "content": full_prompt if not img_b64 else [
                         {"type": "text", "text": full_prompt},
                         {"type": "image_url", "image_url": {
                             "url": f"data:image/jpeg;base64,{img_b64}"
@@ -1804,7 +1816,7 @@ class OllamaWorker(QThread):
             # wants json_schema, not the OpenAI json_object type.)
             "response_format": {
                 "type": "json_schema",
-                "json_schema": self._schema(),
+                "json_schema": schema or self._schema(),
             },
         }
         url = f"{self.ollama_url}/v1/chat/completions"
@@ -2273,12 +2285,12 @@ class MetadataWriter:
         return title, caption, keywords
 
     @staticmethod
-    def find_complete(filepaths, use_sidecar=False, adobe_naming=False,
-                      chunk=50):
-        """The files that already have a title, a caption and keywords, read
-        the way a write would find them (a RAW's sidecar first, then the RAW).
-        Camera text in the caption field doesn't count. Reads many files per
-        ExifTool call, because a folder can hold thousands."""
+    def read_many(filepaths, use_sidecar=False, adobe_naming=False, chunk=50,
+                  cancelled=lambda: False):
+        """{photo: [(title, caption, keywords) or None if unreadable, for each
+        file a write would look in: a RAW's sidecar first, then the RAW]}.
+        Reads many files per ExifTool call, because a folder can hold
+        thousands."""
         key = lambda f: os.path.normcase(os.path.abspath(str(f)))
         sources = {}  # photo -> files to read, most important first
         for fp in filepaths:
@@ -2293,29 +2305,66 @@ class MetadataWriter:
         found = {}
         exiftool = MetadataWriter.find_exiftool() or "exiftool"
         for start in range(0, len(wanted), chunk):
+            if cancelled():
+                break
             part = wanted[start:start + chunk]
             try:
-                result = _run([exiftool, "-j", *MetadataWriter._READ_TAGS,
-                               *part],
+                result = _run([exiftool, "-j", "-Error",
+                               *MetadataWriter._READ_TAGS, *part],
                               capture_output=True, text=True, timeout=120)
                 data = json.loads(result.stdout or "[]",
                                   parse_int=str, parse_float=str)
             except Exception:
-                continue  # unreadable files just aren't skipped
+                continue
             for entry in data:
-                found[key(entry.get("SourceFile", ""))] = \
-                    MetadataWriter._parse_entry(entry)
+                if "Error" not in entry:
+                    found[key(entry.get("SourceFile", ""))] = \
+                        MetadataWriter._parse_entry(entry)
+        return {fp: [found.get(key(f)) for f in files]
+                for fp, files in sources.items()}
+
+    @staticmethod
+    def _merge_text(reads):
+        """(title, caption) from what read_many found for one photo."""
+        title = caption = ""
+        for t, c, _ in filter(None, reads):
+            title, caption = title or t, caption or c
+        return title, caption
+
+    @staticmethod
+    def find_complete(filepaths, use_sidecar=False, adobe_naming=False,
+                      chunk=50):
+        """The files that already have a title, a caption and keywords. Camera
+        text in the caption field doesn't count."""
         complete = set()
-        for fp, files in sources.items():
-            title = caption = ""
-            keywords = []
-            for f in files:
-                t, c, k = found.get(key(f), ("", "", []))
-                title, caption = title or t, caption or c
-                keywords = keywords or k
-            if title and caption and keywords:
+        for fp, reads in MetadataWriter.read_many(
+                filepaths, use_sidecar, adobe_naming, chunk).items():
+            title, caption = MetadataWriter._merge_text(reads)
+            if title and caption and any(r[2] for r in reads if r):
                 complete.add(fp)
         return complete
+
+    @staticmethod
+    def preview(metadata, reads, append_keywords=False, title_mode="replace",
+                caption_mode="replace"):
+        """((title, caption, keywords) in the file now, and after a write), or
+        None if a file couldn't be read. reads comes from read_many. Follows
+        the same rules as _embedded_args and _write_sidecar."""
+        if None in reads:
+            return None
+        title, caption = MetadataWriter._merge_text(reads)
+        before = title, caption, reads[0][2]  # a sidecar's keywords, if any
+        meta = copy.copy(metadata)  # text_to_write notes what it wrote
+        new_title = text_to_write("title", meta, title, title_mode)
+        new_caption = text_to_write("caption", meta, caption, caption_mode)
+        keywords = list(dict.fromkeys(
+            name for name, _ in MetadataWriter._keyword_pairs(meta)))
+        if append_keywords or meta.leaves_alone("keywords"):
+            have = {k.lower() for k in before[2]}
+            keywords = before[2] + [k for k in keywords if k.lower() not in have]
+        return before, (title if new_title is None else new_title,
+                        caption if new_caption is None else new_caption,
+                        keywords)
 
     @staticmethod
     def _first_text(entry, tags, title=None):
@@ -2983,6 +3032,32 @@ class MetadataWriteWorker(QThread):
                 arg_lines.append(f"-GPSLongitudeRef={lon_ref}")
 
         return arg_lines
+
+
+class WritePreviewWorker(QThread):
+    """Reads the files and works out what writing would change."""
+    ready = Signal(dict)  # {filepath: MetadataWriter.preview()}
+
+    def __init__(self, items, use_sidecar, adobe_naming, **options):
+        super().__init__()
+        # Copies: the photos can be edited while this runs
+        self.items = [(path, copy.copy(meta)) for path, meta in items]
+        self.use_sidecar, self.adobe_naming = use_sidecar, adobe_naming
+        self.options = options
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    def run(self):
+        reads = MetadataWriter.read_many(
+            [path for path, _ in self.items], self.use_sidecar,
+            self.adobe_naming, cancelled=lambda: self._cancelled)
+        if not self._cancelled:
+            self.ready.emit({
+                path: MetadataWriter.preview(meta, reads[path], **self.options)
+                for path, meta in self.items})
+
 
 # ─────────────────────────────────────────────────────────
 # Drop zone widget
@@ -3999,12 +4074,22 @@ class PhotoScribe(QMainWindow):
         self.new_keywords_btn.setToolTip(
             "Go through the words the AI used that aren't in your list, and add\n"
             "the useful ones as keywords or synonyms. Also makes a file to\n"
-            "import into Lightroom.")
+            "import into Lightroom. For words that fit several keywords, choose\n"
+            "the one to use.")
         self.new_keywords_btn.clicked.connect(self._review_new_keywords)
-        lr_row.addWidget(self.new_keywords_btn)
+        self.saved_choices_btn = QPushButton("Saved Choices…")
+        self.saved_choices_btn.setToolTip(
+            "The words you chose one keyword for, and those you don't want to\n"
+            "see in the review. Remove one to be asked about it again.")
+        self.saved_choices_btn.clicked.connect(self._edit_saved_choices)
         self.keyword_tree_label = QLabel()
         lr_row.addWidget(self.keyword_tree_label, 1)
         lr_layout.addLayout(lr_row)
+        review_row = QHBoxLayout()
+        review_row.addWidget(self.new_keywords_btn)
+        review_row.addWidget(self.saved_choices_btn)
+        review_row.addStretch()
+        lr_layout.addLayout(review_row)
         self.strict_keywords_check = QCheckBox(
             "Strict: only write keywords that are in this list")
         self.strict_keywords_check.setToolTip(
@@ -4018,6 +4103,8 @@ class PhotoScribe(QMainWindow):
         self._keyword_tree = None
         self._keyword_tree_path = ""
         self._keyword_tree_mtime = None
+        self._keyword_choices = {}  # word -> path, for words that fit several
+        self._ignored_keywords = []  # lower case, left out of the review
         self._update_keyword_tree_ui()
 
         self.tabs.addTab(keywords_tab, "Keywords")
@@ -4082,7 +4169,7 @@ class PhotoScribe(QMainWindow):
         self.results_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.results_table.verticalHeader().setVisible(False)
         self.results_table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.results_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.results_table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.results_table.setShowGrid(False)
         self.results_table.setAlternatingRowColors(True)
         self.results_table.currentCellChanged.connect(self._on_result_selected)
@@ -4109,6 +4196,14 @@ class PhotoScribe(QMainWindow):
         self.results_next_btn.clicked.connect(self._results_next)
         results_nav_row.addWidget(self.results_next_btn)
         results_list_layout.addLayout(results_nav_row)
+
+        self.edit_keywords_btn = QPushButton("Edit Keywords of Selected…")
+        self.edit_keywords_btn.setToolTip(
+            "Add or remove keywords on several photos. Select them with Ctrl or\n"
+            "Shift, or press Ctrl+A for all.")
+        self.edit_keywords_btn.setStyleSheet("font-size: 11px; padding: 4px 10px;")
+        self.edit_keywords_btn.clicked.connect(self._edit_selected_keywords)
+        results_list_layout.addWidget(self.edit_keywords_btn)
 
         results_splitter.addWidget(results_list_widget)
 
@@ -4282,6 +4377,8 @@ class PhotoScribe(QMainWindow):
         self._results_photo = None   # the photo the user is looking at
         self._run_photos = []
         self._write_worker = None
+        self._preview_worker = None
+        self._suggester = None
         self._reset_auto_write()
         self._detail_metadata = None  # what the detail panel was filled from
         self._updating_detail = False
@@ -4318,6 +4415,16 @@ class PhotoScribe(QMainWindow):
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(self._stop_processing)
         action_row.addWidget(self.stop_btn)
+
+        self.preview_btn = QPushButton("Check Changes…")
+        self.preview_btn.setObjectName("exportBtn")
+        self.preview_btn.setMinimumHeight(40)
+        self.preview_btn.setToolTip(
+            "Shows what each file has now and what it will have after writing.\n"
+            "Nothing is written until you confirm.")
+        self.preview_btn.setEnabled(False)
+        self.preview_btn.clicked.connect(self._preview_write)
+        action_row.addWidget(self.preview_btn)
 
         self.write_btn = QPushButton()
         self._set_button_icon(self.write_btn, "Write Metadata to Files", "document-save", "💾")
@@ -4508,6 +4615,12 @@ class PhotoScribe(QMainWindow):
             self.keywords_edit.setPlainText(keywords_vocab)
         self.strict_keywords_check.setChecked(
             self.settings.value("strict_keywords", "false") == "true")
+        try:
+            saved = json.loads(str(self.settings.value("keyword_choices", "") or "{}"))
+            self._keyword_choices = dict(saved.get("choices", {}))
+            self._ignored_keywords = list(saved.get("ignored", []))
+        except (ValueError, TypeError, AttributeError):
+            self.log("The saved keyword choices couldn't be read")
         self._set_keyword_tree(str(self.settings.value("keyword_tree_path", "") or ""))
         # apply theme settings
         self.current_theme = self.settings.value("theme", "dark")
@@ -4697,7 +4810,7 @@ class PhotoScribe(QMainWindow):
     def _background_threads(self):
         """Every worker thread the window may own, running or not."""
         names = ("worker", "_posts_worker", "_write_worker", "_file_loader",
-                 "_pull_thread")
+                 "_pull_thread", "_preview_worker", "_suggester")
         return [t for t in (getattr(self, n, None) for n in names) if t is not None]
 
     def _hard_exit(self):
@@ -5141,7 +5254,7 @@ class PhotoScribe(QMainWindow):
         self._posts_photo = None
         if self._posts_worker:
             self._posts_worker.cancel()
-        self.write_btn.setEnabled(False)
+        self._set_write_enabled(False)
         self.export_btn.setEnabled(False)
         if self.worker:
             self._discard_results = True
@@ -5742,7 +5855,7 @@ class PhotoScribe(QMainWindow):
         if restored > 0:
             self._refresh_photo_table()
             self._refresh_results_table()
-            self.write_btn.setEnabled(True)
+            self._set_write_enabled(True)
             self.export_btn.setEnabled(True)
             self.log(f"Resumed progress: {restored} photos already processed.")
         return restored
@@ -5804,7 +5917,7 @@ class PhotoScribe(QMainWindow):
 
         self.generate_btn.setVisible(False)
         self.stop_btn.setVisible(True)
-        self.write_btn.setEnabled(False)
+        self._set_write_enabled(False)
         self.export_btn.setEnabled(False)
         self.progress_bar.setVisible(True)
         self.progress_bar.setMaximum(len(self.photos))
@@ -5980,8 +6093,12 @@ class PhotoScribe(QMainWindow):
             return
         self._enable_write_btn()
 
+    def _set_write_enabled(self, enabled):
+        self.write_btn.setEnabled(enabled)
+        self.preview_btn.setEnabled(enabled and self._preview_worker is None)
+
     def _enable_write_btn(self):
-        self.write_btn.setEnabled(bool(self._get_completed_photos()))
+        self._set_write_enabled(bool(self._get_completed_photos()))
 
     # ── Results ──
 
@@ -6149,6 +6266,51 @@ class PhotoScribe(QMainWindow):
         kw_count = len(photo.metadata.keywords)
         self.kw_count_label.setText(f"{kw_count} keyword{'s' if kw_count != 1 else ''}")
 
+    def _edit_selected_keywords(self):
+        rows = sorted({i.row() for i in self.results_table.selectedIndexes()})
+        photos = [self._results_rows[r] for r in rows if r < len(self._results_rows)]
+        if not photos:
+            self.status_label.setText("Select photos in Results first")
+            return
+        counts, spelling = {}, {}
+        for photo in photos:
+            for key, word in {k.lower(): k for k in photo.metadata.keywords}.items():
+                spelling.setdefault(key, word)
+                counts[key] = counts.get(key, 0) + 1
+        dialog = EditKeywordsDialog(
+            len(photos),
+            [(spelling[k], counts[k]) for k in sorted(counts, key=lambda k: (-counts[k], k))],
+            self.append_keywords_check.isChecked(), self)
+        if dialog.exec():
+            self._change_keywords(photos, dialog.added, dialog.removed)
+
+    def _change_keywords(self, photos, added, removed):
+        """Add keywords to photos and remove others (given in lower case)."""
+        unknown = []
+        if self._keyword_tree and added:
+            added, unmatched = self._keyword_tree.apply(added)
+            unknown = [word for word, _ in unmatched]
+        changed = []
+        for photo in photos:
+            if photo.metadata is None:  # being generated again
+                continue
+            kept = [k for k in photo.metadata.keywords if k.lower() not in removed]
+            have = {k.lower() for k in kept}
+            new = kept + [k for k in added if k.lower() not in have]
+            if new != photo.metadata.keywords:
+                photo.metadata.keywords = new
+                changed.append(photo)
+                if photo.metadata is self._detail_metadata:
+                    self._load_detail(photo)
+        self._save_progress(changed)
+        text = (f"Changed the keywords of {len(changed)} photo"
+                f"{'s' if len(changed) != 1 else ''}")
+        if unknown and self._strict_keywords():
+            text += (f". Not in your Lightroom keywords, so won't be written: "
+                     f"{', '.join(unknown)}")
+        self.log(text)
+        self.status_label.setText(text)
+
     def _on_post_edited(self):
         """Sync edits in the post boxes back to the photo, and recount."""
         for pid in self.post_boxes:
@@ -6200,7 +6362,62 @@ class PhotoScribe(QMainWindow):
 
     # ── Write metadata ──
 
-    def _write_metadata(self, auto=False, photos=None):
+    def _translate_keywords(self, photos):
+        """Work out what to write for each keyword from the Lightroom keyword
+        list. Done here as well as when generating, so keywords typed in
+        Results, imported from CSV or generated earlier are covered too.
+        Returns the words that strict mode leaves out."""
+        tree, strict = self._keyword_tree, self._strict_keywords()
+        left_out = {}
+        for p in photos:
+            words = MetadataWriter._norm_keywords(p.metadata.keywords)
+            p.metadata.keyword_pairs = (
+                tree.pairs(words, strict) if tree and words else None)
+            if tree and strict:
+                for word, _ in tree.apply(words, strict)[1]:
+                    left_out.setdefault(word.lower(), word)
+        return left_out
+
+    def _preview_write(self):
+        """Check Changes: read the files, then show what a write would do."""
+        if self._write_worker is not None:
+            self.status_label.setText("Wait for the current write to finish")
+            return
+        if not MetadataWriter.check_exiftool():
+            self._show_exiftool_missing_dialog()
+            return
+        photos = self._get_completed_photos()
+        if not photos or not self._keyword_tree_ready():
+            return
+        self._translate_keywords(photos)
+        worker = self._preview_worker = WritePreviewWorker(
+            [(p.filepath, p.metadata) for p in photos],
+            use_sidecar=self.sidecar_check.isChecked(),
+            adobe_naming=self.sidecar_naming_combo.currentIndex() == 0,
+            append_keywords=self.append_keywords_check.isChecked(),
+            title_mode=self._text_mode("title"),
+            caption_mode=self._text_mode("caption"))
+        worker.ready.connect(self._show_preview)
+        worker.finished.connect(self._on_preview_stopped)
+        self.preview_btn.setEnabled(False)
+        self.status_label.setText(f"Reading {len(photos)} files…")
+        worker.start()
+
+    def _on_preview_stopped(self):
+        if self._preview_worker is not None:
+            self._preview_worker.wait()  # it reports just before it ends
+        self._preview_worker = None
+        self.preview_btn.setEnabled(self.write_btn.isEnabled())
+
+    def _show_preview(self, results):
+        self.status_label.setText("Ready")
+        dialog = WritePreviewDialog(results, self)
+        if dialog.exec():
+            self._write_metadata(confirmed=True, photos=[
+                p for p in self._get_completed_photos()
+                if p.filepath in results and p.filepath not in dialog.skipped])
+
+    def _write_metadata(self, auto=False, photos=None, confirmed=False):
         """Start writing. Returns True if a write was started."""
         if getattr(self, "_write_worker", None) is not None:
             self.status_label.setText("Wait for the current write to finish")
@@ -6219,17 +6436,7 @@ class PhotoScribe(QMainWindow):
         if not self._keyword_tree_ready():
             return False
 
-        # Translate here as well as when generating, so keywords typed in
-        # Results, imported from CSV or generated earlier are covered too.
-        tree, strict = self._keyword_tree, self._strict_keywords()
-        left_out = {}
-        for p in completed:
-            words = MetadataWriter._norm_keywords(p.metadata.keywords)
-            p.metadata.keyword_pairs = (
-                tree.pairs(words, strict) if tree and words else None)
-            if tree and strict:
-                for word, _ in tree.apply(words, strict)[1]:
-                    left_out.setdefault(word.lower(), word)
+        left_out = self._translate_keywords(completed)
         strict_note = ""
         if left_out:
             names = sorted(left_out.values(), key=str.lower)
@@ -6263,7 +6470,7 @@ class PhotoScribe(QMainWindow):
             gps_note = ("\nGPS: " + ", ".join(parts)
                         + " (photos that already have GPS keep it).")
 
-        if not auto:
+        if not auto and not confirmed:
             reply = QMessageBox.question(
                 self, "Write Metadata",
                 f"Write metadata to {len(completed)} file(s)?\n\n"
@@ -6287,7 +6494,7 @@ class PhotoScribe(QMainWindow):
             self.progress_bar.setMaximum(len(items))
             self.progress_bar.setValue(0)
             self.status_label.setText("Writing metadata...")
-        self.write_btn.setEnabled(False)
+        self._set_write_enabled(False)
 
         # Per-photo coordinates: a track match first, then the GPS fields.
         # Photos that already carry GPS keep theirs (checked at write time).
@@ -6504,7 +6711,7 @@ class PhotoScribe(QMainWindow):
         self._refresh_photo_table()
         if matched > 0:
             self._refresh_results_table()
-            self.write_btn.setEnabled(True)
+            self._set_write_enabled(True)
             self.export_btn.setEnabled(True)
 
         # Show summary
@@ -6547,6 +6754,7 @@ class PhotoScribe(QMainWindow):
                 mtime = os.path.getmtime(path)
                 if self._keyword_tree is None or mtime != self._keyword_tree_mtime:
                     self._keyword_tree = KeywordTree.load(path)
+                    self._keyword_tree.set_choices(self._keyword_choices)
                     self._keyword_tree_mtime = mtime
                     self.log(f"Loaded {len(self._keyword_tree)} Lightroom "
                              f"keywords from {path}")
@@ -6570,7 +6778,8 @@ class PhotoScribe(QMainWindow):
 
     def _new_keywords(self):
         """[(word, number of photos)] of the words on processed photos that
-        the Lightroom keyword list doesn't have, most used first."""
+        the Lightroom keyword list doesn't have or has several keywords for,
+        most used first."""
         counts, spelling = {}, {}
         for photo in self._get_completed_photos():
             words = {w.lower(): w for w in
@@ -6580,8 +6789,8 @@ class PhotoScribe(QMainWindow):
                 counts[key] = counts.get(key, 0) + 1
         found = []
         for key, count in counts.items():
-            match = self._keyword_tree.match(key)
-            if not match.keyword and not match.candidates:
+            if (key not in self._ignored_keywords
+                    and not self._keyword_tree.match(key).keyword):
                 found.append((spelling[key], count))
         return sorted(found, key=lambda item: (-item[1], item[0].lower()))
 
@@ -6600,21 +6809,36 @@ class PhotoScribe(QMainWindow):
                 "The processed photos have no words that are missing from your "
                 "Lightroom keyword list.")
             return
-        dialog = NewKeywordsDialog(self._keyword_tree, words, self)
-        if not dialog.exec() or not dialog.additions:
+        dialog = NewKeywordsDialog(
+            self._keyword_tree, words, self, self._make_suggester)
+        if not dialog.exec():
+            return
+        if dialog.ignored:
+            self._save_keyword_choices(ignored=sorted(
+                {*self._ignored_keywords, *map(str.lower, dialog.ignored)}))
+        if not dialog.additions and not dialog.choices:
             return
         try:
-            import_path, photos = self._add_new_keywords(dialog.additions)
+            import_path, photos = self._add_new_keywords(
+                dialog.additions, dialog.choices)
         except (OSError, ValueError) as e:
             self.log(f"Could not add to the keyword list: {e}")
             QMessageBox.warning(self, "Review New Keywords",
                                 f"Nothing was added to your keyword list.\n\n{e}")
             return
-        count = len(dialog.additions)
-        text = (f"Added {count} word{'s' if count != 1 else ''} to your keyword list."
+        parts = []
+        if dialog.choices:
+            count = len(dialog.choices)
+            parts.append(f"Saved which keyword to use for {count} "
+                         f"word{'s' if count != 1 else ''}.")
+        if dialog.additions:
+            count = len(dialog.additions)
+            parts.append(
+                f"Added {count} word{'s' if count != 1 else ''} to your keyword list."
                 "\n\nTo add them to Lightroom's keyword list, choose Metadata → "
                 f"Import Keywords there and pick:\n{import_path}\n\nDo this "
                 "before you export your keywords from Lightroom again.")
+        text = "\n\n".join(parts)
         if not photos:
             QMessageBox.information(self, "Review New Keywords", text)
         elif QMessageBox.question(
@@ -6628,18 +6852,57 @@ class PhotoScribe(QMainWindow):
                 "before writing.") == QMessageBox.Yes:
             self._write_metadata(photos=photos)
 
-    def _add_new_keywords(self, additions):
-        """Save [(the AI's word, Addition)] to the keyword list and give the
-        keywords to the photos the words came from. Returns the file to import
-        into Lightroom and those photos."""
-        import_path = save_additions(
-            self._keyword_tree_path, [a for _, a in additions])
+    def _make_suggester(self, words):
+        """Asks the connected model to group words. Raises ValueError, with a
+        message for the user, if it can't now."""
+        settings = self._worker_settings([], photos=[])
+        if not settings["model"]:
+            raise ValueError("No model selected. Connect to one in Settings.")
+        if self._suggester is not None and self._suggester.isRunning():
+            raise ValueError("The AI is still busy with the last question. "
+                             "Try again in a moment.")
+        self._suggester = GroupSuggester(
+            OllamaWorker(**settings).ask, self._keyword_tree, words)
+        self._suggester.failed.connect(
+            lambda e: self.log(f"Suggesting keyword groups failed: {e}"))
+        return self._suggester
+
+    def _save_keyword_choices(self, choices=None, ignored=None):
+        if choices is not None:
+            self._keyword_choices = choices
+            if self._keyword_tree:
+                self._keyword_tree.set_choices(choices)
+        if ignored is not None:
+            self._ignored_keywords = ignored
+        self.settings.setValue("keyword_choices", json.dumps(
+            {"choices": self._keyword_choices, "ignored": self._ignored_keywords}))
+
+    def _edit_saved_choices(self):
+        dialog = SavedChoicesDialog(
+            self._keyword_choices, self._ignored_keywords, self)
+        if dialog.exec():
+            self._save_keyword_choices(dialog.choices, dialog.ignored)
+
+    def _add_new_keywords(self, additions, choices=None):
+        """Save [(the AI's word, Addition)] to the keyword list and {word:
+        path} as the keywords to use for those words, and give the keywords to
+        the photos the words came from. Returns the file to import into
+        Lightroom (None without additions) and those photos."""
+        import_path = None
+        if additions:
+            import_path = save_additions(
+                self._keyword_tree_path, [a for _, a in additions])
+            self.log(f"Added {len(additions)} words to {self._keyword_tree_path}. "
+                     f"To import into Lightroom: {import_path}")
+        if choices:
+            self._save_keyword_choices({
+                **self._keyword_choices,
+                **{word.lower(): path for word, path in choices.items()}})
         self._keyword_tree_mtime = None  # read it again
         self._refresh_keyword_tree()
-        self.log(f"Added {len(additions)} words to {self._keyword_tree_path}. "
-                 f"To import into Lightroom: {import_path}")
         tree = self._keyword_tree
         added = {word.lower(): a.word for word, a in additions}
+        added.update((word.lower(), word) for word in choices or {})
         changed = []
         for photo in self._get_completed_photos():
             meta = photo.metadata

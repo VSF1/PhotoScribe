@@ -215,7 +215,7 @@ Generated keywords are matched to yours by name, synonym, plural or British/Amer
 To add the useful ones to your list:
 
 1. In the **Keywords** tab, press **Review New Keywords…**.
-2. For each word you want, choose *New keyword under* or *Synonym of*, then find the keyword in your list by typing part of its name. Words left on *Skip* aren't added.
+2. For each word you want, choose *New keyword under* or *Synonym of*, then find the keyword in your list by typing part of its name. **Suggest Groups with AI** asks the connected model to fill in the empty ones, for you to check. Words left on *Skip* aren't added, and *Don't show again* hides a word from later reviews.
 3. Press **Save**. PhotoScribe adds the words to its list and to the photos they came from, and offers to write those photos.
 4. In Lightroom, choose **Metadata → Import Keywords** and pick the file ending in `- new for Lightroom.txt`, next to your list. Do this before you export your keywords again, or the new export won't have them. Then check that new synonyms arrived. If one is missing, add it in Lightroom's keyword settings.
 
@@ -223,9 +223,14 @@ To add the useful ones to your list:
 
 You can also edit your keywords in Lightroom and export to the same file. PhotoScribe picks up the changes.
 
-If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Type the full path in Results, for example `Food|Fruit|Orange`. The exception is a keyword lying loose at the top level: the one in your hierarchy is used instead.
+If two of your keywords share a name, such as a colour and a fruit called Orange, PhotoScribe doesn't guess. Press **Review New Keywords…** and choose *Always use* with the one you mean. PhotoScribe remembers it, also when you export your list again. To change your mind, press **Saved Choices…**. For a single photo, type the full path in Results instead, for example `Food|Fruit|Orange`. The exception is a keyword lying loose at the top level: the one in your hierarchy is used instead.
 
 Try it on a few copies first and check the result in Lightroom. There is a sample list to experiment with, as [text](samples/lightroom_keywords_sample.txt) and [CSV](samples/lightroom_keywords_sample.csv).
+
+### Editing several photos and checking before writing
+
+- **Edit Keywords of Selected…** in the Results tab adds keywords to all selected photos or removes them. Select photos with Ctrl or Shift, or press Ctrl+A for all.
+- **Check Changes…** compares each file with what will be written, and marks with ⚠ where existing text or keywords would be replaced or removed. Untick photos to leave them out, then press **Write Metadata**, or cancel.
 
 ### Options
 

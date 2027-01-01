@@ -2,6 +2,15 @@
 
 All notable changes to PhotoScribe are recorded here. Dates are ISO (YYYY-MM-DD).
 
+## [1.8.5.15] — 2027-01-01
+
+### Added
+- **Choose once what an ambiguous word means.** *Review New Keywords* now also lists words that fit several of your Lightroom keywords, such as a colour and a mood both called "blue". Pick one with *Always use*, and it is used from then on, also after you export your list again. Before, strict mode always left these words out.
+- **Don't show again** in the same window hides a word from later reviews. **Saved Choices…** (Keywords tab) lists these words and your choices, so you can take them back.
+- **Suggest Groups with AI** asks the connected model where the new words belong in your list. You still decide for each word.
+- **Edit Keywords of Selected…** (Results) adds or removes keywords on several photos at once.
+- **Check Changes…** shows what each file has now and what it will have after writing, and marks text or keywords that would be lost. You can leave out single photos before you write.
+
 ## [1.8.5.14] — 2026-12-31
 
 ### Added

@@ -119,6 +119,7 @@ class KeywordTree:
     def __init__(self, keywords):
         self.keywords = keywords
         self._paths, self._exact, self._loose = {}, {}, {}
+        self._choices = {}
         self._groups = {id(kw.parent) for kw in keywords}  # have keywords below
         for kw in keywords:
             if kw.heading:
@@ -238,6 +239,23 @@ class KeywordTree:
         alone would mean something else or be ambiguous."""
         return kw.name if self.match(kw.name).keyword is kw else kw.path
 
+    def set_choices(self, choices):
+        """{word: path}: which keyword the user wants for a word that fits
+        several. Covers the word's plural and other spellings too."""
+        self._choices = {form: _fold(path) for word, path in choices.items()
+                         for form in _variants(word)}
+        self._choices.update(
+            (_fold(word), _fold(path)) for word, path in choices.items())
+
+    def _chosen(self, text, found):
+        """The one of these keywords that the user chose for this word. A
+        choice that no longer fits the list has no effect."""
+        for form in (_fold(text), *_variants(text)):
+            for kw in found:
+                if _fold(kw.path) == self._choices.get(form):
+                    return kw
+        return None
+
     def _prefer_filed(self, found):
         """Drop keywords lying loose at the top level (nothing above or below
         them) when the same word is also filed under a parent."""
@@ -246,8 +264,8 @@ class KeywordTree:
 
     def match(self, text):
         """Safest first: full path, exact name or synonym, then variants.
-        Several hits at one step means ambiguous, never a guess, except that
-        a keyword in the hierarchy wins over a loose one."""
+        Several hits at one step means ambiguous, never a guess, unless the
+        user chose one. A keyword in the hierarchy wins over a loose one."""
         text = str(text)
         if SEP in text:
             parts = SEP.join(_fold(p) for p in text.split(SEP))
@@ -260,7 +278,8 @@ class KeywordTree:
         found = self._prefer_filed(found)
         if len(found) == 1:
             return Match(found[0])
-        return Match(candidates=found)
+        chosen = self._chosen(text, found)
+        return Match(chosen) if chosen else Match(candidates=found)
 
     def apply(self, words, strict=False):
         """Translate words to this tree. Returns (labels, unmatched), where

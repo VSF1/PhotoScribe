@@ -135,7 +135,7 @@ The main design choices, with their reasons and costs. The reasons come from the
 
 **Later addition.** Unmatched words can be filed from a review window (1.8.5.14). It changes the exported file and makes an import file, and still leaves the Lightroom catalogue alone.
 
-**Not built yet.** Suggestions from a local embedding model. Those should stay suggestions, because related words such as "heron" and "egret" aren't the same thing.
+**Later addition.** The connected model can suggest groups for new words (1.8.5.15). A second model inside the app, such as an embedding model, was left out: it would make the download larger and compete for graphics memory. Suggestions stay suggestions, because related words such as "heron" and "egret" aren't the same thing.
 
 ## 15. Keep the API key in the system keyring
 
