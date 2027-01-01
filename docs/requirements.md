@@ -1,6 +1,6 @@
 # Requirements
 
-These were written down from the behaviour of version 1.8.5.14, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
+These were written down from the behaviour of version 1.8.5.15, its tests and its changelog. No earlier specification exists. IDs are for reference in issues and pull requests.
 
 ## Purpose
 
@@ -28,6 +28,8 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F9   | Match keywords to the user's vocabulary, using its exact spelling.                                                                                                                                                 |
 | F9a  | Translate keywords to an imported Lightroom keyword list, using names, synonyms, plurals and spelling variants. Report words that don't match or are ambiguous, and never guess between keywords in the hierarchy. |
 | F9b  | Let the user add unmatched words to the keyword list as keywords or synonyms, apply them to the photos they came from, and make a file to import into Lightroom. |
+| F9c  | Let the user choose once which keyword an ambiguous word means, and hide words from the review. Remember both, and let the user take them back. |
+| F9d  | Suggest a group for each new word with the connected model, on request. Add nothing without the user's confirmation. |
 | F10  | Style the file's metadata for a catalogue, stock agencies or Flickr.                                                                                                                                               |
 | F11  | Write optional social posts and alt text. These are never stored in the photo.                                                                                                                                     |
 | F12  | Optionally skip photos that already have a title, a caption and keywords.                                                                                                                                          |
@@ -52,6 +54,7 @@ PhotoScribe helps photographers caption and keyword many photos. It sends each p
 | F18  | Support both sidecar names: `photo.xmp` and `photo.cr2.xmp`. Reuse an existing sidecar rather than create a second one.                                                                  |
 | F19  | For an existing title or caption, let the user replace it, keep it or add to it. Let them replace or append keywords.                                                                    |
 | F19a | Write the full hierarchy of a matched keyword. In strict mode, write only keywords from the list, and keep the file's own keywords if none match.                                        |
+| F19b | On request, show what a write would change in each file, mark what would be lost, and let the user leave out photos. |
 | F19b | Keep everything else in the photo or sidecar, such as Lightroom's edits, history and ratings. Warn if a RAW file's sidecar has no edits, because reading it in Lightroom can reset them. |
 | F20  | Leave a field in the file unchanged if it was switched off for generation and is still empty.                                                                                            |
 | F21  | Add GPS from typed coordinates, a place lookup or a GPX track, but never replace a photo's own GPS.                                                                                      |

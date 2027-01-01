@@ -31,7 +31,9 @@ flowchart LR
 | `photoscribe.py`                                   | Almost all of the app: helpers, workers, ExifTool access and the window |
 | `collapsible_groupbox.py`                          | The collapsible card used in Settings                                   |
 | `keyword_tree.py`                                  | Reads a Lightroom keyword list and matches words to it. Has no Qt code  |
-| `keyword_review.py`                                | Window for filing the AI's new words in the Lightroom keyword list      |
+| `keyword_review.py`                                | Windows for filing new words, saved choices and editing several photos  |
+| `keyword_ai.py`                                    | Asks the connected model which group new words belong under             |
+| `write_preview.py`                                 | Window that compares the files with what will be written                |
 | `secret_store.py`                                  | Saves the API key in the system keyring                                 |
 | `samples/`                                         | A sample keyword list and Lightroom sidecar, also used by the tests     |
 | `prompt_skills/*.txt`                              | Prompt fragments loaded at start-up                                     |
@@ -124,6 +126,10 @@ Always start ExifTool through `_run()`, or `_popen()` for `-stay_open`. `_run()`
 - `title_base`, `title_written` and the caption equivalents record the original and last-written text, so "Add to existing" doesn't add to its own output.
 - `skipped_fields` lists fields that weren't generated. While they are empty, a write leaves them alone.
 
+### Checking before writing
+
+`WritePreviewWorker` reads the files with `read_many()` and works out the result with `MetadataWriter.preview()`, which must follow the same rules as `_embedded_args()` and `_write_sidecar()`. `tests/test_keyword_tools.py` writes real files in each mode and compares them with the preview.
+
 ### Lightroom edits
 
 Lightroom stores its edits (`crs:`), history and ratings in the same XMP. Only the fields in the table are written, and ExifTool keeps the rest, including settings it doesn't know. `tests/test_lightroom_edits.py` checks this against `samples/lightroom_sidecar_sample.xmp`.
@@ -141,7 +147,9 @@ Keywords are translated twice:
 1. **When generating**, so Results shows the user's own keywords. A repeated name is shown as its full path.
 2. **When writing**, so typed, imported and earlier keywords are covered too. This fills `PhotoMetadata.keyword_pairs` with the plain name and path of each keyword.
 
-Words that match nothing can be filed with `NewKeywordsDialog` in `keyword_review.py`. In strict mode they are dropped from the keywords, so they are kept in `PhotoMetadata.new_words` and the progress file. `save_additions()` inserts lines into the user's list without touching the others, and collects the additions, with the keywords above them, in a second file for Lightroom to import. Ambiguous words aren't offered, because adding them again wouldn't help.
+Words that match nothing can be filed with `NewKeywordsDialog` in `keyword_review.py`. In strict mode they are dropped from the keywords, so they are kept in `PhotoMetadata.new_words` and the progress file. `save_additions()` inserts lines into the user's list without touching the others, and collects the additions, with the keywords above them, in a second file for Lightroom to import. Ambiguous words are offered with their candidates instead. The choice is kept in the settings, not in the list, so it survives a new export. `KeywordTree.set_choices()` applies it in `match()`, and a choice whose keyword no longer exists has no effect.
+
+`GroupSuggester` in `keyword_ai.py` sends the words and numbered groups to the connected model, without a photo. A large list doesn't fit in one question, so it first offers the upper levels and then the groups below each one chosen. Answers that don't fit are dropped, and the user confirms every word.
 
 Before each run, the window reloads the file if it has changed. In strict mode, it stops if the list can't be read.
 
